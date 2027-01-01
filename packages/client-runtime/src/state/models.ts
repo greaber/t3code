@@ -248,6 +248,8 @@ export interface EnvironmentThreadShell {
    * local visited state they keep.
    */
   readonly lastVisitedAt?: string | null;
+  /** What the agent says it wants from the user or waits for; null or absent when it said nothing. */
+  readonly inboxStatus?: import("@t3tools/contracts").OrchestrationV2InboxStatus | null;
   /** Server-tracked open history for search ranking. */
   readonly opens?: import("@t3tools/contracts").OrchestrationV2ThreadOpens | null;
   readonly titleRegeneration?: { readonly requestId: string; readonly startedAt: string } | null;
@@ -414,6 +416,7 @@ export function presentThreadShell(
     ...(thread.lastVisitedAt === undefined
       ? {}
       : { lastVisitedAt: nullableIso(thread.lastVisitedAt) }),
+    inboxStatus: thread.inboxStatus ?? null,
     opens: thread.opens ?? null,
     titleRegeneration:
       thread.titleRegeneration == null

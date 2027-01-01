@@ -447,6 +447,10 @@
       "types": "./src/state/threadInbox.ts",
       "default": "./src/state/threadInbox.ts"
     },
+    "./state/thread-inbox-status": {
+      "types": "./src/state/threadInboxStatus.ts",
+      "default": "./src/state/threadInboxStatus.ts"
+    },
     "./state/thread-needs-you": {
       "types": "./src/state/threadNeedsYou.ts",
       "default": "./src/state/threadNeedsYou.ts"

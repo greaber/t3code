@@ -226,6 +226,8 @@ export function threadNeedLabel(
   const need = threadNeed(thread, { now });
   if (need === null) return undefined;
   if (need.kind === "suggestion") return need.suggestion.headline;
+  // The card already shows each ask.
+  if (need.kind === "ask") return undefined;
   return need.kind === "approval"
     ? resolve(msg("Waiting for your approval"))
     : resolve(msg("Waiting for your answer"));
@@ -961,28 +963,24 @@ export type SidebarThreadStatus =
   | "limited"
   | "ready";
 
-export function shouldRecedeSidebarThread(input: {
+/** Whether the row has something the user hasn't read or has to act on, which its title shows in bold. */
+export function sidebarThreadWantsAttention(input: {
   status: SidebarThreadStatus;
   isUnread: boolean;
   isWoke: boolean;
-  isActive: boolean;
-  isSelected: boolean;
 }): boolean {
-  if (
-    input.isActive ||
-    input.isSelected ||
-    input.status === "input" ||
-    input.status === "request"
-  ) {
-    return false;
+  switch (input.status) {
+    case "input":
+    case "request":
+    case "failed":
+    case "limited":
+      return true;
+    case "preparing":
+    case "working":
+      return false;
+    default:
+      return input.isUnread || input.isWoke;
   }
-  if (input.status === "preparing" || input.status === "working" || input.status === "waiting") {
-    return true;
-  }
-  if (input.status === "ready" || input.status === "approval") {
-    return !input.isUnread && !input.isWoke;
-  }
-  return false;
 }
 
 type SidebarThreadStatusInput = Pick<

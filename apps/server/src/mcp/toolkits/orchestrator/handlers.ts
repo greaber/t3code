@@ -2,6 +2,7 @@ import { OrchestratorMcpFailure } from "@t3tools/contracts";
 import { OrchestratorToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
 
+import * as ThreadInboxStatus from "../../../orchestration-v2/ThreadInboxStatus.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
@@ -85,6 +86,22 @@ const handlers = {
               }),
           ),
         );
+    }),
+  ),
+  t3_inbox_status: McpToolAccess.readsAsCaller((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const caller = yield* McpInvocationContext.requireThreadScope(scope, "t3_inbox_status");
+      yield* ThreadInboxStatus.setThreadInboxStatus(caller.thread.threadId, input).pipe(
+        Effect.mapError(
+          (error) =>
+            new OrchestratorMcpFailure({
+              code: typeof error.cause === "string" ? "invalid_request" : "orchestration_error",
+              message: typeof error.cause === "string" ? error.cause : error.message,
+            }),
+        ),
+      );
+      return {};
     }),
   ),
   schedule_task: McpToolAccess.either(

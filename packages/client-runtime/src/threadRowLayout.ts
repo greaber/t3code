@@ -26,6 +26,7 @@ export const SIDEBAR_ROW_ITEMS = [
       $context: "how long ago a thread was active, or its status such as Working",
     }),
   },
+  { id: "opened", label: msg("Last opened", { $context: "when the user last opened a thread" }) },
   { id: "spacer", label: msg("Spacer", { $context: "flexible empty space in a layout" }) },
 ] as const;
 
@@ -81,6 +82,7 @@ const DEFAULT_STORED_LAYOUT: DefaultStoredLayout = {
   middle: ["title"],
   bottom: [
     "environment:wide",
+    "opened",
     "spacer",
     "terminals",
     "subagents",
@@ -108,7 +110,7 @@ export const MOBILE_DEFAULT_STORED_LAYOUT: DefaultStoredLayout = {
   top: ["projectIcon", "title:wrap", "time"],
   middle: [],
   bottom: ["environment:wide", "spacer", "pullRequest", "agents"],
-  hidden: ["projectName", "branch:wide", "terminals", "subagents", "issues"],
+  hidden: ["projectName", "branch:wide", "terminals", "subagents", "issues", "opened"],
   keep: ["middle", "bottom"],
 };
 
@@ -281,7 +283,10 @@ export function insertSidebarRowSpacer(
   return { layout: next, key };
 }
 
-/** Hides an item without saving, as mobile does for terminals, which its list does not track. */
+/** What mobile's thread list does not track, so its layout and settings leave it out. */
+export const MOBILE_UNTRACKED_ROW_ITEMS: ReadonlyArray<SidebarRowItemId> = ["terminals", "opened"];
+
+/** Hides an item without saving, as mobile does for what its list does not track. */
 export function withoutSidebarRowItem(
   layout: SidebarRowLayout,
   id: SidebarRowItemId,

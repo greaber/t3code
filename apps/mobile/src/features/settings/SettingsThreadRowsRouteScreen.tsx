@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   MOBILE_DEFAULT_STORED_LAYOUT,
+  MOBILE_UNTRACKED_ROW_ITEMS,
   SIDEBAR_ROW_ITEMS,
   findSidebarRowToken,
   insertSidebarRowSpacer,
@@ -233,8 +234,7 @@ export function SettingsThreadRowsRouteScreen() {
     AsyncResult.isSuccess(preferences) ? (preferences.value.threadRowLayout ?? {}) : {},
     MOBILE_DEFAULT_STORED_LAYOUT,
   );
-  // The thread list does not track terminals, so the preview leaves them out as the list does.
-  const rowLayout = withoutSidebarRowItem(layout, "terminals");
+  const rowLayout = MOBILE_UNTRACKED_ROW_ITEMS.reduce(withoutSidebarRowItem, layout);
   // Each edit reads the newest saved layout, so quick changes never undo one another.
   const edit = (change: (current: SidebarRowLayout) => SidebarRowLayout) => {
     void save({

@@ -1,5 +1,6 @@
 // @effect-diagnostics globalTimers:off - Shelf placement timers run in web and native clients, outside an Effect runtime.
 import { threadRuntimeIsActive, type EnvironmentThreadShell } from "./models.ts";
+import { hasOpenWait } from "./threadInboxStatus.ts";
 import { toSortableTimestamp } from "./threadSort.ts";
 import { effectiveSnoozed } from "./threadSettled.ts";
 
@@ -13,13 +14,38 @@ type WorkingThreadInput = Pick<
   | "latestRun"
   | "runtime"
   | "remoteWorking"
+  | "inboxStatus"
+  | "latestUserAuthoredMessageAt"
 >;
 
-export function isThreadWorking(thread: WorkingThreadInput): boolean {
+const clockMs = () => {
+  // @effect-diagnostics-next-line globalDate:off - Waits and grace periods end on wall-clock time shared by web and native clients.
+  return Date.now();
+};
+
+/** Whether the latest run answers the user, rather than a wake or another agent's message. */
+function runAnswersUser(thread: WorkingThreadInput): boolean {
+  if (thread.latestUserAuthoredMessageAt === undefined) return true;
+  const sentAt = toSortableTimestamp(thread.latestUserAuthoredMessageAt ?? undefined);
+  const requestedAt = toSortableTimestamp(thread.latestRun?.requestedAt ?? undefined);
+  return sentAt !== null && (requestedAt === null || sentAt >= requestedAt);
+}
+
+/** Whether the thread has nothing for the user and carries on by itself. */
+export function isThreadWorking(thread: WorkingThreadInput, nowMs = clockMs()): boolean {
   if (thread.hasPendingApprovals || thread.hasPendingUserInput) return false;
   if (thread.pendingSubagentRequest != null) return false;
+  const active = thread.remoteWorking === true || threadRuntimeIsActive(thread.runtime);
+  const status = thread.inboxStatus;
+  if (status != null) {
+    if (status.asks.length > 0) return false;
+    // Background wakes must not move a thread with follow-ups in and out of the inbox.
+    if (status.followUps.length > 0 && !(active && runAnswersUser(thread))) return false;
+  }
   if (thread.remoteWorking) return true;
-  if (!threadRuntimeIsActive(thread.runtime) && thread.runtime?.status !== "idle") return false;
+  if (!active && thread.runtime?.status !== "idle") {
+    return thread.latestRun?.status === "completed" && hasOpenWait(status, nowMs);
+  }
   const run = thread.latestRun;
   const runSettled =
     run !== null &&
@@ -162,10 +188,6 @@ export function createInboxReturnTracker() {
   const listeners = new Set<() => void>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let version = 0;
-  const now = () => {
-    // @effect-diagnostics-next-line globalDate:off - The grace deadline is wall-clock time shared by web and native clients.
-    return Date.now();
-  };
   const schedule = () => {
     clearTimeout(timer);
     timer = undefined;
@@ -176,7 +198,7 @@ export function createInboxReturnTracker() {
     if (next === Infinity) return;
     timer = setTimeout(
       () => {
-        const at = now();
+        const at = clockMs();
         for (const [key, state] of states) {
           if (state.deadline !== null && state.deadline <= at) {
             state.working = false;
@@ -188,7 +210,7 @@ export function createInboxReturnTracker() {
         version++;
         for (const listener of listeners) listener();
       },
-      Math.max(0, next - now()),
+      Math.max(0, next - clockMs()),
     );
   };
   return {
@@ -208,17 +230,17 @@ export function createInboxReturnTracker() {
         timer = undefined;
         states.clear();
         returns.clear();
-        return { isWorking: isThreadWorking, returnedAt: () => undefined };
+        return { isWorking: (thread) => isThreadWorking(thread), returnedAt: () => undefined };
       }
       const present = new Set<string>();
-      const at = now();
+      const at = clockMs();
       // @effect-diagnostics-next-line globalDate:off - Snooze checks compare wall-clock ISO times.
       const observedAt = new Date(at).toISOString();
       for (const thread of threads) {
         const key = keyOf(thread);
         present.add(key);
         const previous = states.get(key);
-        const actual = isThreadWorking(thread);
+        const actual = isThreadWorking(thread, at);
         const placement =
           actual || previous?.working
             ? JSON.stringify([
@@ -237,6 +259,7 @@ export function createInboxReturnTracker() {
           thread.hasPendingUserInput ||
           thread.pendingSubagentRequest != null ||
           (thread.pendingGuestMessageCount ?? 0) > 0 ||
+          (thread.inboxStatus?.asks.length ?? 0) > 0 ||
           (thread.interactionMode === "plan" && thread.hasActionableProposedPlan) ||
           thread.runtime?.lastError != null ||
           thread.latestRun?.status === "failed";

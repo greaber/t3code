@@ -567,6 +567,23 @@ export const OrchestrationV2ThreadSuggestion = Schema.Struct({
 });
 export type OrchestrationV2ThreadSuggestion = typeof OrchestrationV2ThreadSuggestion.Type;
 
+const InboxStatusLine = TrimmedNonEmptyString.check(Schema.isMaxLength(200));
+
+/** What a thread's agent says it wants from the user or waits for. Its row in the thread list shows this. */
+export const OrchestrationV2InboxStatus = Schema.Struct({
+  /** Answers, decisions or actions only the user can give. A message from the user clears them. */
+  asks: Schema.Array(InboxStatusLine).check(Schema.isMaxLength(5)),
+  /** Waits T3 Code cannot see. After `until` the thread returns to the inbox, so none gets lost. */
+  waitingFor: Schema.Array(Schema.Struct({ what: InboxStatusLine, until: IsoDateTime })).check(
+    Schema.isMaxLength(5),
+  ),
+  /** With nothing in any list, the work is done and the thread is ready to settle. */
+  followUps: Schema.Array(InboxStatusLine).check(Schema.isMaxLength(5)),
+  /** When the oldest unanswered ask was made; null without one. */
+  askedAt: Schema.NullOr(IsoDateTime),
+});
+export type OrchestrationV2InboxStatus = typeof OrchestrationV2InboxStatus.Type;
+
 const SuggestionHistory = Schema.Struct({
   suggestion: OrchestrationV2ThreadSuggestion,
   outcome: Schema.Literals(["message", "dismissed"]),
@@ -636,6 +653,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   lastSnoozeWakeAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
   suggestion: Schema.optional(Schema.NullOr(OrchestrationV2ThreadSuggestion)),
+  inboxStatus: Schema.optional(Schema.NullOr(OrchestrationV2InboxStatus)),
   guestShare: Schema.optional(Schema.NullOr(ThreadGuestShare)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -2727,6 +2745,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
   suggestion: Schema.optional(Schema.NullOr(OrchestrationV2ThreadSuggestion)),
+  inboxStatus: Schema.optional(Schema.NullOr(OrchestrationV2InboxStatus)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   pinOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
@@ -4149,6 +4168,13 @@ const OrchestrationV2InternalCommand = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     suggestion: Schema.NullOr(OrchestrationV2ThreadSuggestion),
+  }),
+  // The thread's agent sends this through its MCP tool.
+  Schema.Struct({
+    type: Schema.Literal("thread.inbox-status.set"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    status: OrchestrationV2InboxStatus.mapFields(({ askedAt: _askedAt, ...lists }) => lists),
   }),
   // The server issues this after checking the value against the run's declared schema.
   Schema.Struct({

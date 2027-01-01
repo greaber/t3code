@@ -728,6 +728,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.unsnooze":
     case "thread.suggestion.set":
     case "thread.suggestion.dismiss":
+    case "thread.inbox-status.set":
     case "thread.auto-settle.set":
     case "thread.pin":
     case "thread.unpin":
@@ -958,6 +959,15 @@ function askedForLinkedMachine(
 
 // A workspace change detaches the session, which can settle the calling run at once. Queuing its
 // follow-up in a later command would let a delegated task report its result before that exists.
+/** A message from the user answers the agent's asks and reopens work the agent called done. */
+function inboxStatusAfterUserMessage(
+  status: OrchestrationV2AppThread["inboxStatus"],
+): OrchestrationV2AppThread["inboxStatus"] {
+  if (status == null) return status;
+  if (status.waitingFor.length === 0 && status.followUps.length === 0) return null;
+  return status.asks.length === 0 ? status : { ...status, asks: [], askedAt: null };
+}
+
 function metadataUpdateContinuation(
   command: Extract<OrchestrationV2Command, { readonly type: "thread.metadata.update" }>,
 ): Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }> | undefined {
@@ -4874,6 +4884,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           | "thread.unsnooze"
           | "thread.suggestion.set"
           | "thread.suggestion.dismiss"
+          | "thread.inbox-status.set"
           | "thread.auto-settle.set"
           | "thread.pin"
           | "thread.unpin"
@@ -5027,6 +5038,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandId: command.commandId,
           commandType: command.type,
           cause: `Thread ${command.threadId} ${problem}, so it cannot hold a suggestion.`,
+        });
+      }
+    }
+    if (command.type === "thread.inbox-status.set") {
+      yield* refuseMovedThread(command, thread.handoff);
+      if (
+        thread.archivedAt !== null ||
+        thread.delegatedFrom != null ||
+        !isListedThreadLineage(thread.lineage)
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "This thread has no row in the inbox. Say it in your final reply instead.",
         });
       }
     }
@@ -5527,6 +5552,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return thread.suggestion?.id === command.suggestionId
             ? { ...thread, suggestion: null }
             : thread;
+        // Nor is what the agent records about its thread; the turn it belongs to already is.
+        case "thread.inbox-status.set":
+          return {
+            ...thread,
+            inboxStatus: {
+              ...command.status,
+              askedAt:
+                command.status.asks.length === 0
+                  ? null
+                  : (thread.inboxStatus?.askedAt ?? DateTime.formatIso(now)),
+            },
+          };
         case "thread.unsnooze": {
           const alreadyAwake = thread.snoozedUntil == null;
           return {
@@ -6113,6 +6150,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // Older clients cannot decode a new event type, and this one carries the whole thread.
         case "thread.suggestion.set":
         case "thread.suggestion.dismiss":
+        case "thread.inbox-status.set":
           return "thread.metadata-updated" as const;
         case "thread.pull-request.link":
         case "thread.pull-request.unlink":
@@ -11319,7 +11357,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...rest,
           ...(command.handoff === null ? {} : { handoff: command.handoff }),
           // The thread continues elsewhere, so nothing can be sent from here.
-          ...(next === "departed" ? { suggestion: null } : {}),
+          ...(next === "departed" ? { suggestion: null, inboxStatus: null } : {}),
           updatedAt: now,
         },
       });
@@ -17398,6 +17436,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.unsnooze":
       case "thread.suggestion.set":
       case "thread.suggestion.dismiss":
+      case "thread.inbox-status.set":
       case "thread.auto-settle.set":
       case "thread.pin":
       case "thread.unpin":
@@ -17456,12 +17495,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         let thread = yield* refuseNativeSubagentMessage(command);
         yield* refuseMovedThread(command, thread.handoff);
         const sendsSuggestion = isThreadSuggestionMessageId(command.messageId);
+        const writtenByUser =
+          command.createdBy === "user" &&
+          command.scheduledTaskId === undefined &&
+          command.idleCompaction === undefined;
+        const inboxStatus = writtenByUser
+          ? inboxStatusAfterUserMessage(thread.inboxStatus)
+          : thread.inboxStatus;
         if (
           sendsSuggestion ||
-          (thread.suggestion != null &&
-            command.createdBy === "user" &&
-            command.scheduledTaskId === undefined &&
-            command.idleCompaction === undefined)
+          (writtenByUser && thread.suggestion != null) ||
+          inboxStatus !== thread.inboxStatus
         ) {
           const known = yield* projectionStore
             .getMessagesById(command.threadId, [command.messageId])
@@ -17499,7 +17543,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               }
             }
             yield* recordSuggestion(events, command, thread, "message");
-            thread = { ...thread, suggestion: null };
+            thread = { ...thread, suggestion: null, inboxStatus };
             // Before the message's own events, so a later one that carries the whole thread agrees.
             yield* emit(
               events,

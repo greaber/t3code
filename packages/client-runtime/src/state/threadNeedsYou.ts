@@ -6,9 +6,9 @@ import { effectiveSnoozed } from "./threadSettled.ts";
 
 type ThreadNeed =
   | { readonly kind: "suggestion"; readonly suggestion: OrchestrationV2ThreadSuggestion }
-  | { readonly kind: "approval" | "answer"; readonly since: number };
+  | { readonly kind: "approval" | "answer" | "ask"; readonly since: number };
 
-/** What a listed thread wants from the user: a suggested message to look at, or an answer. */
+/** What a listed thread wants from the user: a suggested message to look at, or something only they can give. */
 export function threadNeed(
   thread: EnvironmentThreadShell,
   options: { readonly now: string },
@@ -24,7 +24,8 @@ export function threadNeed(
   if (suggestion != null) return { kind: "suggestion", suggestion };
   const approval = thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval";
   if (!approval && !thread.hasPendingUserInput && thread.pendingSubagentRequest == null) {
-    return null;
+    const askedAt = thread.inboxStatus?.askedAt;
+    return askedAt == null ? null : { kind: "ask", since: Date.parse(askedAt) };
   }
   // A child's request has no time on its parent, so the parent's last change stands in for it.
   const since = thread.source.pendingRuntimeRequest?.createdAt ?? thread.source.updatedAt;
@@ -32,7 +33,7 @@ export function threadNeed(
 }
 
 /**
- * The Needs you list: suggestions by their order, then threads that only wait for an answer,
+ * The Needs you list: suggestions by their order, then threads that want something else,
  * longest wait first. Pass listed threads only.
  */
 export function threadsNeedingUser<T extends EnvironmentThreadShell>(

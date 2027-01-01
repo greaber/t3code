@@ -41,9 +41,11 @@ import {
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
+import * as ThreadInboxStatus from "../../../orchestration-v2/ThreadInboxStatus.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
@@ -169,6 +171,22 @@ const BackgroundWaitTool = Tool.make("t3_background_wait", {
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutBackgroundWait);
+
+const InboxStatusTool = Tool.make("t3_inbox_status", {
+  description:
+    "Set what this thread's row in the user's inbox says. Your reply doesn't set it. Each call replaces the last, so pass every list in full. All three empty: everything asked for is done and the thread is ready to settle.",
+  parameters: ThreadInboxStatus.ThreadInboxStatusInput,
+  success: Schema.Struct({}),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [...dependencies, SecureRandom.SecureRandom],
+})
+  .annotate(Tool.Title, "Set inbox status")
+  // Only changes what the user's thread list says; Claude Plan mode blocks tools without this.
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.inboxThreadsOnly);
 
 const ScheduleTaskTool = Tool.make("schedule_task", {
   description:
@@ -386,6 +404,7 @@ export const OrchestratorToolkit = Toolkit.make(
   TaskCancelTool,
   WorkflowStopTool,
   BackgroundWaitTool,
+  InboxStatusTool,
   ScheduleTaskTool,
   ListScheduledTasksTool,
   DeleteScheduledTaskTool,

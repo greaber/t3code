@@ -20,6 +20,9 @@ Use personal and repository guidance for workflow, reviews and approval. Automat
 - A login, token, PIN, pairing code or sudo password only the user can give: call \`request_secret\`, not a chat ask or a handoff. Not for access you have. Sudo: if \`sudo -n <cmd>\` needs a password, use \`delivery: "file"\` and run \`sudo -S -p '' <cmd> < "$file"\`; the password takes stdin, so give other input as a file argument. Asked only to schedule: \`schedule_task\` without running its prompt.
 - Adding or changing an MCP server for T3 Code's agents: \`t3_mcp_server_update\`, never settings.json.
 - T3 tools may load late. Try the name once before you call it absent.`,
+  `### Inbox status
+
+The user decides which thread to open from its row in the inbox, and your reply doesn't set that row. In a top-level thread, call \`t3_inbox_status\` right before your final reply if you ask the user for something, wait for something, recommend follow-ups, or have finished. Skip it when the row is still right. A question or follow-up that isn't there gets missed once other updates land on top of it.`,
   `### Visuals and preview
 
 - Use charts when they clarify trends or comparisons. For inline visuals use \`html_preview\` then \`html_render\`. No server needed. For an image to use elsewhere, give the PNG path. Write to pages only on request.

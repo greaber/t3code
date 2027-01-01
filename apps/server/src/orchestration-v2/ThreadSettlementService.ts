@@ -195,6 +195,14 @@ export function isAutoSettlementCandidate(
   if (thread.pendingRuntimeRequest !== null) return false;
   // Settling removes a suggestion the user has not seen yet.
   if (thread.suggestion != null) return false;
+  // It would also hide what the agent asked for or still waits for.
+  if (
+    thread.inboxStatus != null &&
+    (thread.inboxStatus.asks.length > 0 ||
+      thread.inboxStatus.waitingFor.some(({ until }) => Date.parse(until) > nowMs))
+  ) {
+    return false;
+  }
   // A guest is waiting on the owner; settling would hide the Request.
   if ((thread.pendingGuestMessageCount ?? 0) > 0) return false;
   if (thread.activityRunStatus != null) return false;
