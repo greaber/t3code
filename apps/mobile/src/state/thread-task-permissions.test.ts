@@ -641,6 +641,29 @@ describe("mobile task permissions", () => {
   });
 });
 
+it("returns a typed answer to the thread composer when its question is dismissed", () => {
+  const requestId = RuntimeRequestId.make("input");
+  state.pendingRequests = {
+    approvals: [],
+    userInputs: [
+      {
+        requestId,
+        createdAt: "2026-09-05T00:00:00.000Z",
+        responseCapability: "live",
+        dismissible: true,
+        questions: [state.question],
+      },
+    ],
+  };
+  state.draft.text = "Already here";
+  useSelectedThreadRequests().onChangeUserInputCustomAnswer(requestId, "language", "Why only one?");
+  makeThreadRequestsResolvedAnnouncer(
+    EnvironmentId.make("secondary"),
+    ThreadId.make("thread"),
+  )([{ id: requestId, status: "resolved", decision: "cancel" }]);
+  expect(state.draft.text).toBe("Already here\n\nWhy only one?");
+});
+
 it.each(["cancelled", "expired"] as const)(
   "returns unsent attachments to the thread composer when a question is %s",
   (status) => {

@@ -117,6 +117,19 @@ class TextOutboxTest {
     }
 
     @Test
+    fun aMessageSentInsteadOfAnsweringNamesTheQuestionUntilItBecomesAFollowUp() = runTest {
+        rows.upsert(first.copy(insteadOfAnswering = "req"))
+        val sent = mutableListOf<JsonObject>()
+        start { sent.add(it); accepted }
+        assertEquals("one", rows.removed.receive())
+        assertEquals("two", rows.removed.receive())
+        assertEquals(listOf("req", null), sent.map { it["insteadOfAnswering"]?.jsonPrimitive?.content })
+        val refused = first.copy(insteadOfAnswering = "req", status = "refused")
+        assertEquals("req", refused.retry("run", asFollowUp = false).insteadOfAnswering)
+        assertEquals(null, refused.retry(null, asFollowUp = true).insteadOfAnswering)
+    }
+
+    @Test
     fun anAnswerKeepsItsCommandAndQuestionIdsAndRechecksBeforeRetry() = runTest {
         rows.upsert(first.copy(answer = answer))
         val sent = mutableListOf<JsonObject>()

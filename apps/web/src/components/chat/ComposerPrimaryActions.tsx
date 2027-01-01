@@ -7,21 +7,13 @@ import {
   type ReactNode,
 } from "react";
 import { msg, useGT, useMessages } from "gt-react";
-import {
-  CheckIcon,
-  ChevronLeftIcon,
-  Minimize2Icon,
-  PlayIcon,
-  CornerUpRightIcon,
-  ListPlusIcon,
-} from "lucide-react";
+import { CheckIcon, Minimize2Icon, PlayIcon, CornerUpRightIcon, ListPlusIcon } from "lucide-react";
 import { useEnvironmentIdentificationMode } from "~/hooks/useSettings";
 import type { MessageResolver } from "~/i18n/messages";
 import { formatContextWindowTokens } from "~/lib/contextWindow";
 import { cn, isMacPlatform } from "~/lib/utils";
 import { useShortcutModifierState } from "../../shortcutModifierState";
 import { StageBackdropButtonArt, useSidebarStageBackdropVariant } from "../SidebarStageBackdrop";
-import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -32,7 +24,7 @@ import {
 
 interface PendingActionState {
   questionIndex: number;
-  isLastQuestion: boolean;
+  nextQuestionIndex: number | null;
   canAdvance: boolean;
   isResponding: boolean;
   isComplete: boolean;
@@ -66,7 +58,7 @@ interface ComposerPrimaryActionsProps {
   isEditingQueuedMessage?: boolean;
   onSubmitMessage?: MouseEventHandler<HTMLButtonElement>;
   onResume?: () => void;
-  onPreviousPendingQuestion: () => void;
+  onShowPendingQuestion: (questionIndex: number) => void;
   onInterrupt: () => void;
   compactBeforeSendTokens?: number | null;
   hideCompactToggle?: boolean;
@@ -77,7 +69,7 @@ interface ComposerPrimaryActionsProps {
 const formatPendingPrimaryActionLabel = (
   input: {
     compact: boolean;
-    isLastQuestion: boolean;
+    submits: boolean;
     isResponding: boolean;
     questionIndex: number;
   },
@@ -87,11 +79,11 @@ const formatPendingPrimaryActionLabel = (
     return resolve(msg("Submitting..."));
   }
   if (input.compact) {
-    return input.isLastQuestion
+    return input.submits
       ? resolve(msg("Submit", { $context: "verb, submits answers" }))
       : resolve(msg("Next", { $context: "button that goes to the next question" }));
   }
-  if (!input.isLastQuestion) {
+  if (!input.submits) {
     return resolve(msg("Next question"));
   }
   return input.questionIndex > 0 ? resolve(msg("Submit answers")) : resolve(msg("Submit answer"));
@@ -258,7 +250,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   isEditingQueuedMessage = false,
   onSubmitMessage,
   onResume,
-  onPreviousPendingQuestion,
+  onShowPendingQuestion,
   onInterrupt,
   compactBeforeSendTokens = null,
   hideCompactToggle = false,
@@ -311,55 +303,33 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   );
 
   if (pendingAction) {
+    const { nextQuestionIndex } = pendingAction;
+    // Enter must not skip an unanswered question, so only a click on the button leaves one.
+    const skips = nextQuestionIndex !== null && !pendingAction.canAdvance && !voiceInputActive;
     return (
       <div className={cn("flex items-center justify-end", compact ? "gap-1.5" : "gap-2")}>
-        {pendingAction.questionIndex > 0 ? (
-          compact ? (
-            <Button
-              size="icon-sm"
-              variant="outline"
-              {...pointerFocusProps}
-              onClick={onPreviousPendingQuestion}
-              disabled={pendingAction.isResponding}
-              aria-label={gt("Previous question")}
-            >
-              <ChevronLeftIcon className="size-3.5" />
-            </Button>
-          ) : (
-            <Button
-              size="sm"
-              variant="outline"
-              {...pointerFocusProps}
-              onClick={onPreviousPendingQuestion}
-              disabled={pendingAction.isResponding}
-            >
-              {gt("Previous", { $context: "button that goes to the previous question" })}
-            </Button>
-          )
-        ) : null}
         {children}
         <button
-          type="submit"
+          type={skips ? "button" : "submit"}
           className={cn(messageActionPillClassName, "h-8 sm:h-7", compact ? "px-3" : "px-4")}
           {...pointerFocusProps}
           onClick={(event) => {
             if (stopPhase === "landed") event.preventDefault();
+            else if (skips) onShowPendingQuestion(nextQuestionIndex);
           }}
           disabled={
-            !canOperateThread ||
-            isEnvironmentUnavailable ||
-            isSendDisabled ||
             pendingAction.isResponding ||
-            (!voiceInputActive &&
-              (pendingAction.isLastQuestion
-                ? !pendingAction.isComplete
-                : !pendingAction.canAdvance))
+            (!skips &&
+              (!canOperateThread ||
+                isEnvironmentUnavailable ||
+                isSendDisabled ||
+                (!voiceInputActive && nextQuestionIndex === null && !pendingAction.isComplete)))
           }
         >
           {formatPendingPrimaryActionLabel(
             {
               compact,
-              isLastQuestion: pendingAction.isLastQuestion,
+              submits: nextQuestionIndex === null,
               isResponding: pendingAction.isResponding,
               questionIndex: pendingAction.questionIndex,
             },

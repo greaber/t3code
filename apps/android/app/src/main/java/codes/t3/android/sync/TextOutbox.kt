@@ -118,7 +118,7 @@ internal fun QueuedAnswer.checkQuestion(threadId: String, snapshot: JsonObject):
     val capability = (current["responseCapability"] as? JsonObject)?.get("type")
     if (capability == JsonPrimitive("not_resumable") || (capability != null &&
         capability != JsonPrimitive(if (messageMode) "message" else "live")) ||
-        T3ProtocolParser.canDismissQuestion(request.payloadJson) != messageMode
+        T3ProtocolParser.isMessageQuestion(request.payloadJson) != messageMode
     ) return QuestionState.Changed
     val form = T3ProtocolParser.parseQuestionsFromPayload(request.payloadJson)
     return if (form == questions && form.isNotEmpty()) QuestionState.Current else QuestionState.Changed
@@ -224,7 +224,10 @@ private suspend fun OutboxEntity.deliver(
     val command = if (answer != null) {
         T3Commands.respondUserInput(threadId, answer.requestId, answer.answers, commandId)
     } else {
-        T3Commands.messageDispatch(commandId, threadId, messageId, text, dispatchMode, targetRunId, modelSelectionJson)
+        T3Commands.messageDispatch(
+            commandId, threadId, messageId, text, dispatchMode, targetRunId, modelSelectionJson,
+            insteadOfAnswering = insteadOfAnswering,
+        )
     }
     val receipt = try {
         dispatch(command) as? JsonObject
@@ -306,6 +309,7 @@ internal fun OutboxEntity.retry(runningRunId: String?, asFollowUp: Boolean): Out
         } else messageId,
         dispatchMode = if (asFollowUp) "queue_after_active" else dispatchMode,
         targetRunId = if (asFollowUp) null else targetRunId,
+        insteadOfAnswering = if (asFollowUp) null else insteadOfAnswering,
         createdAt = System.currentTimeMillis(),
     )
 }

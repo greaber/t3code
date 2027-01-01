@@ -19,6 +19,7 @@ import {
   questionAttachmentDraftPrefix,
   changeQuestionAttachmentPreparation,
   clearQuestionAttachmentDraft,
+  moveQuestionAttachmentsToThreadDraft,
   usePendingUserInputAnswers,
   useQuestionAttachmentPreparation,
 } from "./questionAttachments";
@@ -267,3 +268,15 @@ it.each(["cancelled", "expired"] as const)(
     expect(getPreparingComposerImages(keys[3]!).map(({ id }) => id)).toEqual(["stay"]);
   },
 );
+it("moves compressing images without holding up an answer to the question they left", () => {
+  const key = questionAttachmentDraftId(environmentId, threadId, requestId, "q");
+  addPreparingComposerImages(key, [
+    { id: "shot", name: "shot.png", file: new File(["shot"], "shot.png"), hidden: false },
+  ]);
+  changeQuestionAttachmentPreparation(key, 1);
+  expect(moveQuestionAttachmentsToThreadDraft({ environmentId, threadId }, [key])).toBe(true);
+  expect(useQuestionAttachmentPreparation.getState().counts[key]).toBe(0);
+  const threadKey = composerTargetKey({ environmentId, threadId });
+  expect(getPreparingComposerImages(threadKey).map(({ id }) => id)).toEqual(["shot"]);
+  cancelPreparingComposerImages(threadKey);
+});

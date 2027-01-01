@@ -87,6 +87,7 @@ import { buildCodexPlatformContext } from "../../provider/CodexDeveloperInstruct
 import * as ModelManifest from "../../provider/ModelManifest.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
+import { unansweredQuestionNotice } from "../unansweredQuestion.ts";
 import * as CodexAdapterV2 from "./CodexAdapterV2.ts";
 import { withCodexReplayChildMetadata } from "./CodexAdapterV2.testkit.ts";
 import * as CodexAdapterV2Testkit from "./CodexAdapterV2.testkit.ts";
@@ -6272,7 +6273,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
-  it.effect("returns a Codex question's answer under its native question id", () =>
+  it.effect.each([
+    { reply: "answer", sent: "A" },
+    { reply: "refusal to answer", sent: unansweredQuestionNotice("cancel") },
+  ])("returns a Codex question's $reply under its native question id", ({ reply, sent }) =>
     Effect.gen(function* () {
       const nativeThreadId = "question-id-thread";
       const nativeTurnId = "question-id-turn";
@@ -6305,7 +6309,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           {
             type: "expect_outbound",
             label: "answer",
-            frame: { id: 100, result: { answers: { " choice ": { answers: ["A"] } } } },
+            frame: { id: 100, result: { answers: { " choice ": { answers: [sent] } } } },
           },
           {
             type: "emit_inbound",
@@ -6344,7 +6348,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       const publishedId = questionItem()!.questions[0]!.id;
       yield* harness.runtime.respondToRuntimeRequest({
         requestId: request()!.id,
-        answers: { [publishedId]: ["A"] },
+        ...(reply === "answer"
+          ? { answers: { [publishedId]: ["A"] } }
+          : { decision: "cancel" as const }),
       });
       yield* harness.firstTerminal;
     }).pipe(

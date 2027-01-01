@@ -12936,6 +12936,42 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     });
   });
 
+  /** `decline` tells the agent that the user's message follows; `cancel` that nothing does. */
+  const closeUserInputUnanswered = Effect.fn("Orchestrator.closeUserInputUnanswered")(function* (
+    command: Extract<
+      OrchestrationV2Command,
+      { readonly type: "thread.user-input.dismiss" | "message.dispatch" }
+    >,
+    request: OrchestrationV2RuntimeRequest,
+    decision: "decline" | "cancel",
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+  ) {
+    const { responseCapability } = request;
+    if (
+      request.kind !== "user_input" ||
+      (responseCapability.type !== "message" &&
+        !(responseCapability.type === "live" && responseCapability.dismissible === true))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "This question needs an answer. Answer it or stop the turn.",
+      });
+    }
+    yield* dispatchRuntimeRequestRespond(
+      {
+        type: "runtime-request.respond",
+        commandId: command.commandId,
+        threadId: command.threadId,
+        requestId: request.id,
+        decision,
+      },
+      events,
+      effects,
+    );
+  });
+
   const dispatchThreadUserInputDismiss = Effect.fn("Orchestrator.dispatchThreadUserInputDismiss")(
     function* (
       command: Extract<OrchestrationV2Command, { readonly type: "thread.user-input.dismiss" }>,
@@ -12956,24 +12992,45 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "This question has already been answered.",
         });
       }
-      if (request.kind !== "user_input" || request.responseCapability.type !== "message") {
-        return yield* new OrchestratorDispatchError({
-          commandId: command.commandId,
-          commandType: command.type,
-          cause: "This question needs an answer. Answer it or stop the turn.",
-        });
+      yield* closeUserInputUnanswered(command, request, "cancel", events, effects);
+    },
+  );
+
+  /** A message the user sent instead of answering closes the question and then goes out as usual. */
+  const dispatchMessageInsteadOfAnswer = Effect.fn("Orchestrator.dispatchMessageInsteadOfAnswer")(
+    function* (
+      command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+      requestId: RuntimeRequestId,
+      events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+      effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    ) {
+      const { request, session } = yield* projectionStore
+        .getRuntimeResponseContext(command.threadId, requestId)
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+          ),
+        );
+      // Another device may have answered first. The message still has to reach the agent.
+      if (request === undefined || request.status !== "pending") {
+        return yield* dispatchMessage(command, events, effects);
       }
-      yield* dispatchRuntimeRequestRespond(
-        {
-          type: "runtime-request.respond",
-          commandId: command.commandId,
-          threadId: command.threadId,
-          requestId: command.requestId,
-          decision: "cancel",
-        },
-        events,
-        effects,
-      );
+      const closing = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
+      const sending = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
+      yield* closeUserInputUnanswered(command, request, "decline", events, closing);
+      const cancelled = yield* dispatchMessage(command, events, sending);
+      const close = yield* Ref.get(closing);
+      const send = yield* Ref.get(sending);
+      // The agent goes on as soon as its question closes, so a steer must already be there. A
+      // restart instead takes the open question down with the turn, so the question closes first.
+      const sendsFirst =
+        send.some((effect) => effect.request.type === "provider-turn.steer") &&
+        session?.capabilities.turns.activeSteeringRefusedWhileAwaitingUser !== true;
+      yield* Ref.update(effects, (existing) => [
+        ...existing,
+        ...(sendsFirst ? [...send, ...close] : [...close, ...send]),
+      ]);
+      return cancelled;
     },
   );
 
@@ -17480,7 +17537,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 text: guestSend.text,
                 context: { version: 1 as const, records: [], guest: guestSend.guest },
               };
-        cancelUnsettledEffects = yield* dispatchMessage(dispatched, events, effects);
+        cancelUnsettledEffects =
+          command.insteadOfAnswering === undefined
+            ? yield* dispatchMessage(dispatched, events, effects)
+            : yield* dispatchMessageInsteadOfAnswer(
+                dispatched,
+                command.insteadOfAnswering,
+                events,
+                effects,
+              );
         yield* recordSubagentFollowup(dispatched, events).pipe(mapDispatchError(command));
         break;
       }

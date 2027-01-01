@@ -1438,6 +1438,8 @@ export default function ChatView(props: ChatViewProps) {
   const attachmentEnvironmentConfig = environmentById.get(environmentId)?.serverConfig ?? null;
   const attachmentUploadsCapabilityKnown = attachmentEnvironmentConfig !== null;
   const supportsQuestionAttachments = attachmentEnvironmentConfig !== null;
+  const supportsMessageInsteadOfAnswer =
+    attachmentEnvironmentConfig?.environment.capabilities.messageInsteadOfAnswer === true;
   const supportsAttachmentUploads = attachmentEnvironmentConfig !== null;
   const advertisedFileAttachmentBytes =
     attachmentEnvironmentConfig?.environment.capabilities.fileAttachments?.maxUploadBytes ?? null;
@@ -1548,7 +1550,8 @@ export default function ChatView(props: ChatViewProps) {
     onChangeActivePendingUserInputCustomAnswer,
     onAdvanceActivePendingUserInput,
     onAdvanceActivePendingUserInputStable,
-    onPreviousActivePendingUserInputQuestion: onPreviousActivePendingUserInputQuestionStable,
+    onShowPendingUserInputQuestion: onShowPendingUserInputQuestionStable,
+    onMessageAgentChange: onMessageAgentChangeStable,
   } = usePendingThreadRequests({
     environmentId,
     activeThreadId,
@@ -4104,6 +4107,7 @@ export default function ChatView(props: ChatViewProps) {
                                 attachmentUploadsCapabilityKnown={attachmentUploadsCapabilityKnown}
                                 supportsAttachmentUploads={supportsAttachmentUploads}
                                 supportsQuestionAttachments={supportsQuestionAttachments}
+                                supportsMessageInsteadOfAnswer={supportsMessageInsteadOfAnswer}
                                 maxFileAttachmentBytes={maxFileAttachmentBytes}
                                 routeKind={routeKind}
                                 routeThreadRef={routeThreadRef}
@@ -4233,9 +4237,10 @@ export default function ChatView(props: ChatViewProps) {
                                   onAdvanceActivePendingUserInputStable
                                 }
                                 onDismissActivePendingUserInput={onDismissUserInputStable}
-                                onPreviousActivePendingUserInputQuestion={
-                                  onPreviousActivePendingUserInputQuestionStable
+                                onShowPendingUserInputQuestion={
+                                  onShowPendingUserInputQuestionStable
                                 }
+                                onMessageAgentChange={onMessageAgentChangeStable}
                                 onChangeActivePendingUserInputCustomAnswer={
                                   onChangeActivePendingUserInputCustomAnswer
                                 }

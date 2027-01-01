@@ -2,6 +2,7 @@ import "~/index.css";
 
 import type { ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
 import { act, fakeTimers, render } from "../../../test/render";
 
 vi.mock("~/hooks/useSettings", () => ({
@@ -28,7 +29,7 @@ function setup() {
     isEnvironmentUnavailable: false,
     isPreparingWorktree: false,
     hasSendableContent: false,
-    onPreviousPendingQuestion: vi.fn(),
+    onShowPendingQuestion: vi.fn(),
     onInterrupt: vi.fn(),
     onResume: vi.fn(),
     onSubmitMessage: vi.fn(),
@@ -44,7 +45,7 @@ it.each(["resume", "draft", "question"] as const)(
       mode === "question"
         ? {
             questionIndex: 0,
-            isLastQuestion: true,
+            nextQuestionIndex: null,
             canAdvance: true,
             isResponding: false,
             isComplete: true,
@@ -216,4 +217,32 @@ it("previews Steer only for the modifier that sends the alternate action on macO
   await press("keydown", "Meta");
   await expect.element(screen.getByRole("button", { name: "Steer message" })).toBeVisible();
   await press("keyup", "Meta");
+});
+
+it("leaves an unanswered question by clicking Next question, without submitting", async () => {
+  const props = setup();
+  const submit = vi.fn();
+  await using screen = await render(
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        submit();
+      }}
+    >
+      <ComposerPrimaryActions
+        {...props}
+        compact={false}
+        pendingAction={{
+          questionIndex: 0,
+          nextQuestionIndex: 1,
+          canAdvance: false,
+          isResponding: false,
+          isComplete: false,
+        }}
+      />
+    </form>,
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Next question" }));
+  expect(props.onShowPendingQuestion).toHaveBeenCalledWith(1);
+  expect(submit).not.toHaveBeenCalled();
 });

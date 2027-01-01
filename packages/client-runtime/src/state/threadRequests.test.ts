@@ -268,11 +268,15 @@ describe("announcing resolved thread requests", () => {
       { id: first, status: "cancelled" },
       { id: second, status: "resolved" },
     ]);
+    const third = RuntimeRequestId.make("third");
+    announce([pending(third)]);
+    announce([{ id: third, status: "resolved", decision: "decline" }]);
 
     expect(recorder.events).toEqual([
       { environmentId, threadId, pendingRequestIds: [first], unansweredRequestIds: [] },
       { environmentId, threadId, pendingRequestIds: [second], unansweredRequestIds: [first] },
       { environmentId, threadId, pendingRequestIds: [], unansweredRequestIds: [first] },
+      { environmentId, threadId, pendingRequestIds: [], unansweredRequestIds: [third] },
     ]);
   });
 });
@@ -392,7 +396,7 @@ describe("pending v2 questions", () => {
     ]);
   });
 
-  it("only marks asynchronous questions as dismissible", () => {
+  it.each([undefined, true])("a live question is dismissible as its provider says: %s", (flag) => {
     const live = {
       ...projection,
       runtimeRequests: projection.runtimeRequests.map((request) => ({
@@ -400,13 +404,14 @@ describe("pending v2 questions", () => {
         responseCapability: {
           type: "live" as const,
           providerSessionId: ProviderSessionId.make("live-session"),
+          ...(flag === undefined ? {} : { dismissible: flag }),
         },
       })),
       turnItems: projection.turnItems.map((item) =>
         item.type === "user_input_request" ? { ...item, responseMode: undefined } : item,
       ),
     };
-    expect(derivePendingThreadRequests(live).userInputs[0]?.dismissible).toBe(false);
+    expect(derivePendingThreadRequests(live).userInputs[0]?.dismissible).toBe(flag === true);
   });
 });
 

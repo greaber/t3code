@@ -223,6 +223,8 @@ data class OutboxEntity(
     val error: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     @field:TypeConverters(AnswerConverter::class) val answer: QueuedAnswer? = null,
+    /** The open question this message replaces. The server closes it unanswered. */
+    val insteadOfAnswering: String? = null,
 )
 
 @Serializable

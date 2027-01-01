@@ -18779,6 +18779,67 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  it.effect.each([
+    { decision: "cancel", says: "closed this without answering" },
+    { decision: "decline", says: "sent you a message instead of answering" },
+  ] as const)(
+    "tells Claude why a closed question has no answers ($decision)",
+    ({ decision, says }) =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make(`attempt-claude-closed-question-${decision}`),
+            text: "Ask me.",
+            attachments: [],
+          }),
+        );
+        const permission = yield* Effect.promise(() =>
+          harness.getOpenedOptions()!.canUseTool!(
+            "AskUserQuestion",
+            {
+              questions: [
+                {
+                  header: "Target",
+                  question: "Where should this deploy?",
+                  options: [
+                    { label: "Production", description: "Deploy to production." },
+                    { label: "Staging", description: "Deploy to staging." },
+                  ],
+                  multiSelect: false,
+                },
+              ],
+            },
+            {
+              signal: new AbortController().signal,
+              toolUseID: "toolu_01ClosedQuestion",
+              requestId: "request-closed-question",
+            },
+          ),
+        ).pipe(Effect.forkScoped);
+        const { runtimeRequest } = yield* Queue.take(harness.runtimeRequestReceipts);
+        assert.ok(runtimeRequest.responseCapability.type === "live");
+        assert.isTrue(runtimeRequest.responseCapability.dismissible);
+        yield* harness.runtime.respondToRuntimeRequest({ requestId: runtimeRequest.id, decision });
+        const result = yield* Fiber.join(permission);
+        assert.ok(result?.behavior === "deny");
+        assert.include(result.message, says);
+        assert.include(result.message, "approved nothing");
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   it.effect("releases output held for a prompt echo when the stream ends", () =>
     Effect.gen(function* () {
       const harness = yield* makeWakeHarnessWithOptions({

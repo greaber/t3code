@@ -83,6 +83,7 @@ object T3Commands {
         targetRunId: String? = null,
         modelSelectionJson: String? = null,
         audio: JsonObject? = null,
+        insteadOfAnswering: String? = null,
     ): JsonObject = buildJsonObject {
         put("type", "message.dispatch")
         put("createdBy", "user")
@@ -92,6 +93,7 @@ object T3Commands {
         put("messageId", messageId)
         put("text", text)
         put("attachments", buildJsonArray { audio?.let { add(it) } })
+        insteadOfAnswering?.let { put("insteadOfAnswering", it) }
         if (!modelSelectionJson.isNullOrBlank()) {
             runCatching { json.parseToJsonElement(modelSelectionJson) }
                 .getOrNull()

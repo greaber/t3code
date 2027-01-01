@@ -334,6 +334,13 @@ internal fun ThreadScreen(
 
     val firstRequestIndex = displayEntries.size + headerSize
     val request = pendingRequests.firstOrNull()
+    // The agent can't read a message while it waits here, so steering closes the question.
+    val blockingQuestionId = remember(pendingRequests, queued) {
+        pendingRequests.firstOrNull { pending ->
+            pending.kind == "user_input" && queued.none { it.answer?.requestId == pending.requestId } &&
+                T3ProtocolParser.isDismissibleBlockingQuestion(pending.payloadJson)
+        }?.requestId
+    }
     val currentLists by syncManager.currentLists.collectAsStateWithLifecycle()
 
     // Observe the scroll edge, not the cursor. A short page of folded work can
@@ -360,7 +367,9 @@ internal fun ThreadScreen(
     val availableTarget = runtime.steerTarget(
         synced = syncStatus == null && canSendHere,
         stopping = stopping,
-        waiting = pendingRequests.isNotEmpty() || thread?.hasPendingRequest == true,
+        // A steer closes the blocking question, so only other requests keep the agent from reading it.
+        waiting = if (blockingQuestionId != null) pendingRequests.size > 1
+            else pendingRequests.isNotEmpty() || thread?.hasPendingRequest == true,
         compacting = runtime.activeRunId in timeline.compacting,
         policy = synced?.steering?.takeIf { it.instanceId == thread?.providerInstanceId },
     )
@@ -676,6 +685,7 @@ internal fun ThreadScreen(
                     slashCommands = mergedCatalog.slashCommands,
                     catalogLoading = catalogLoading || mergedCatalog.slashCommandsPending,
                     activeDispatchMode = activeDispatchMode,
+                    replacesQuestion = blockingQuestionId != null,
                     canSteer = availableTarget != null,
                     onToggleDispatchMode = { actions.toggleDispatch(key) },
                     onOpenModelPicker = { showModelSheet = true },
@@ -716,13 +726,15 @@ internal fun ThreadScreen(
                         if (textToSend.isEmpty()) return@ThreadComposerBar
                         val mode = if (isLive) activeDispatchMode else "start_immediately"
                         val target = steerTargetRunId
-                        actions.send(key) { text ->
+                        val replacedQuestion = blockingQuestionId.takeIf { mode == "steer_active" }
+                        actions.send(key, replacedQuestion) { text ->
                             syncManager.sendMessage(
                                 envId = envId,
                                 threadId = threadId,
                                 text = text,
                                 dispatchMode = mode,
                                 targetRunId = target,
+                                insteadOfAnswering = replacedQuestion,
                             )
                         }
                     },
@@ -831,7 +843,10 @@ internal fun ThreadScreen(
                     submitting = actions.isResponding(key, req.requestId),
                     questionDraft = { actions.questionDraft(key, req.requestId, it) },
                     onDismissQuestion = {
-                        submit { syncManager.dismissUserInput(envId, threadId, req.requestId) }
+                        submit {
+                            syncManager.dismissUserInput(envId, threadId, req.requestId)
+                            actions.returnAnswers(key, req.requestId)
+                        }
                     },
                     onReload = { syncManager.reloadThread(envId, threadId) },
                     onApprove = { decision ->
@@ -1773,6 +1788,7 @@ private fun ThreadComposerBar(
     slashCommands: List<ProviderSlashCommandOption>,
     catalogLoading: Boolean,
     activeDispatchMode: String,
+    replacesQuestion: Boolean,
     canSteer: Boolean,
     onToggleDispatchMode: () -> Unit,
     onOpenModelPicker: () -> Unit,
@@ -1849,6 +1865,14 @@ private fun ThreadComposerBar(
         }
 
         AudioPreview(audio, audioModel, sendingAudio)
+        // The placeholder says so too, but typing hides it.
+        if (replacesQuestion && activeDispatchMode == "steer_active" && !audio.hasAudio && value.text.isNotBlank()) {
+            Text(
+                stringResource(R.string.thread_steer_closes_question),
+                color = T3Colors.Warning,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Bottom,
@@ -1868,7 +1892,11 @@ private fun ThreadComposerBar(
                         } else if (audio.hasAudio) {
                             stringResource(R.string.audio_optional_text)
                         } else if (isLive) {
-                            if (activeDispatchMode == "steer_active") "Steer running agent…" else "Queue follow-up…"
+                            when {
+                                activeDispatchMode != "steer_active" -> "Queue follow-up…"
+                                replacesQuestion -> "Message the agent instead of answering…"
+                                else -> "Steer running agent…"
+                            }
                         } else {
                             "Message agent… ($ for skills, / for commands)"
                         },

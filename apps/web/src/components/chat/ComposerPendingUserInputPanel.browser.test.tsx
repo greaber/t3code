@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
-import { render } from "../../../test/render";
+import { act, fakeTimers, render } from "../../../test/render";
 import type { PendingUserInput } from "../../session-logic";
 import { Select, SelectTrigger } from "../ui/select";
 import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
@@ -35,6 +35,10 @@ function panel(onToggleOption: (questionId: string, optionValue: string) => void
       respondingRequestIds={[]}
       answers={{}}
       questionIndex={0}
+      canMessageAgent={false}
+      messagingAgent={false}
+      onMessageAgentChange={vi.fn()}
+      onShowQuestion={vi.fn()}
       onToggleOption={onToggleOption}
       onAdvance={vi.fn()}
       onDismiss={vi.fn()}
@@ -175,4 +179,91 @@ it("holding a digit key toggles its option once", async () => {
 
   expect(onToggleOption.mock.calls).toEqual([["question", "Incremental"]]);
   expect(consumed).toEqual([true, true, true]);
+});
+
+it("pages through unanswered questions and offers a way out of them", async () => {
+  const onShowQuestion = vi.fn();
+  const onMessageAgentChange = vi.fn();
+  const onDismiss = vi.fn();
+  const questions = ["Rollout", "Region", "Scope"].map((header) => ({
+    ...prompt.questions[0]!,
+    id: header,
+    header,
+  }));
+  const view = (questionIndex: number) => (
+    <ComposerPendingUserInputPanel
+      pendingUserInputs={[{ ...prompt, dismissible: true, questions }]}
+      cwd={undefined}
+      threadRef={threadRef}
+      respondingRequestIds={[]}
+      answers={{}}
+      questionIndex={questionIndex}
+      canMessageAgent
+      messagingAgent={false}
+      onMessageAgentChange={onMessageAgentChange}
+      onShowQuestion={onShowQuestion}
+      onToggleOption={vi.fn()}
+      onAdvance={vi.fn()}
+      onDismiss={onDismiss}
+    />
+  );
+  await using screen = await render(view(0));
+  const previous = screen.getByRole("button", { name: "Previous question" });
+  const next = screen.getByRole("button", { name: "Next question" });
+  await expect.element(previous).toBeDisabled();
+  await userEvent.click(next);
+  await screen.rerender(view(2));
+  await expect.element(next).toBeDisabled();
+  await userEvent.click(next, { force: true });
+  previous.element().focus();
+  await userEvent.keyboard("{Enter}");
+  expect(onShowQuestion.mock.calls).toEqual([[1], [1]]);
+  // The arrows sit in the row that collapses the card.
+  await expect.element(screen.getByText("How should this ship?")).toBeVisible();
+
+  await expect
+    .element(screen.getByRole("button", { name: "Answer question 3" }))
+    .toHaveAttribute("aria-pressed", "true");
+  await userEvent.click(screen.getByRole("button", { name: "Message the agent" }));
+  expect(onMessageAgentChange).toHaveBeenCalledWith(true);
+
+  await userEvent.click(
+    screen.getByRole("button", { name: "Dismiss all questions without answering" }),
+  );
+  expect(onDismiss).toHaveBeenCalledWith(prompt.requestId);
+});
+
+it("does not submit a picked option after the user turns to a message", async () => {
+  using _timers = fakeTimers();
+  const onAdvance = vi.fn();
+  await using screen = await render(
+    <ComposerPendingUserInputPanel
+      pendingUserInputs={[
+        {
+          ...prompt,
+          dismissible: true,
+          questions: [{ ...prompt.questions[0]!, multiSelect: false }],
+        },
+      ]}
+      cwd={undefined}
+      threadRef={threadRef}
+      respondingRequestIds={[]}
+      answers={{}}
+      questionIndex={0}
+      canMessageAgent
+      messagingAgent={false}
+      onMessageAgentChange={vi.fn()}
+      onShowQuestion={vi.fn()}
+      onToggleOption={vi.fn()}
+      onAdvance={onAdvance}
+      onDismiss={vi.fn()}
+    />,
+  );
+  const click = (name: string | RegExp) =>
+    act(() => (screen.getByRole("button", { name }).element() as HTMLButtonElement).click());
+  await click(/Incremental/);
+  await act(() => vi.advanceTimersByTime(100));
+  await click("Message the agent");
+  await act(() => vi.advanceTimersByTime(1000));
+  expect(onAdvance).not.toHaveBeenCalled();
 });

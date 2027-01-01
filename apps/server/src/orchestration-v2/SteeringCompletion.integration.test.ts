@@ -619,6 +619,7 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
     turn: ProviderAdapter.ProviderAdapterV2SteerInput,
   ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterV2Error> = () => Effect.void,
   extraAdapters: ReadonlyArray<ProviderAdapter.ProviderAdapterV2["Service"]> = [],
+  steeringRefusedWhileAwaitingUser = false,
 ) {
   const driver = ProviderDriverKind.make(nativeGoals === undefined ? "codex" : "opencode");
   const cwd = yield* checkpointWorkspace(name);
@@ -627,6 +628,8 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
   const steered: string[] = [];
   const steeredSelections: Array<ModelSelection | undefined> = [];
   const interrupted: ProviderTurnId[] = [];
+  /** Steers, interrupts and question responses, in the order the provider got them. */
+  const delivered: string[] = [];
   const capabilities = {
     ...CodexProviderCapabilitiesV2,
     turns: {
@@ -634,6 +637,7 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
       supportsActiveSteering: canSteer,
       supportsSteeringByInterruptRestart: canRestart,
       activeSteeringAcceptsAttachments: steeringAcceptsAttachments,
+      activeSteeringRefusedWhileAwaitingUser: steeringRefusedWhileAwaitingUser,
       ...(nativeGoals === undefined ? {} : { supportsNativeGoals: nativeGoals }),
     },
   };
@@ -715,10 +719,12 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
             Effect.sync(() => {
               steered.push(turn.message.text);
               steeredSelections.push(turn.modelSelection);
+              delivered.push(`steer: ${turn.message.text}`);
             }).pipe(Effect.andThen(onSteer(turn))),
           interruptTurn: ({ providerTurnId }) =>
             Effect.sync(() => {
               interrupted.push(providerTurnId);
+              delivered.push("interrupt");
             }).pipe(
               Effect.andThen(interruptTurn),
               Effect.andThen(
@@ -746,7 +752,10 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
                 ),
               ),
             ),
-          respondToRuntimeRequest: () => Effect.void,
+          respondToRuntimeRequest: ({ decision }) =>
+            Effect.sync(() => {
+              delivered.push(`respond: ${decision}`);
+            }),
           readThreadSnapshot: () => Effect.die("unused"),
           rollbackThread: () => Effect.die("unused"),
           forkThread: () => Effect.die("unused"),
@@ -802,8 +811,189 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
     yield* (yield* ThreadCommandExecutor.ThreadCommandExecutor).withLock(threadId, Effect.void);
     return threadId;
   });
-  return { cwd, events, started, steered, steeredSelections, interrupted, layer, startFirstTurn };
+  return {
+    cwd,
+    events,
+    started,
+    steered,
+    steeredSelections,
+    interrupted,
+    delivered,
+    layer,
+    startFirstTurn,
+  };
 });
+
+const openLiveQuestion = Effect.fn("openLiveQuestion")(function* (
+  threadId: ThreadId,
+  nodeId: NodeId,
+  dismissible: boolean,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const now = yield* DateTime.now;
+  const requestId = RuntimeRequestId.make("request:question");
+  const { providerSessions, providerTurns } = yield* orchestrator.getThreadProjection(threadId);
+  yield* (yield* EventSink.EventSinkV2).write({
+    events: [
+      {
+        id: EventId.make("question"),
+        type: "runtime-request.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: requestId,
+          nodeId,
+          providerTurnId: providerTurns[0]!.id,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: {
+            type: "live",
+            providerSessionId: providerSessions[0]!.id,
+            ...(dismissible ? { dismissible } : {}),
+          },
+          createdAt: now,
+          resolvedAt: null,
+        },
+      },
+    ],
+  });
+  return requestId;
+});
+
+it.effect.each([
+  { refusesSteers: false, order: ["steer: why these?", "respond: decline"] },
+  { refusesSteers: true, order: ["respond: decline", "steer: why these?"] },
+])(
+  "sends a message in place of answers, steering while the question is open: $refusesSteers",
+  ({ refusesSteers, order }) =>
+    Effect.gen(function* () {
+      const { started, delivered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+        `message-instead-${refusesSteers}`,
+        false,
+        true,
+        undefined,
+        true,
+        undefined,
+        undefined,
+        [],
+        refusesSteers,
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const threadId = yield* startFirstTurn;
+        const requestId = yield* openLiveQuestion(threadId, started[0]!.rootNodeId, true);
+        const send = (name: string, text: string) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(name),
+            threadId,
+            messageId: MessageId.make(`message:${name}`),
+            text,
+            attachments: [],
+            modelSelection: runSelection,
+            dispatchMode: { type: "start_immediately" },
+            deliveryIntent: "steer",
+            insteadOfAnswering: requestId,
+            createdBy: "user",
+            creationSource: "web",
+          });
+        yield* send("instead", "why these?");
+        yield* worker.drain();
+        assert.deepEqual(delivered, order);
+        const { runtimeRequests } = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(runtimeRequests[0]?.status, "resolved");
+        assert.equal(runtimeRequests[0]?.decision, "decline");
+
+        // The question is closed by now, but what the user wrote must not be lost.
+        yield* send("late", "one more thing");
+        yield* worker.drain();
+        assert.deepEqual(delivered, [...order, "steer: one more thing"]);
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+// An interrupt takes the open question down, so closing it afterwards would report a failed answer.
+it.effect("closes the question before a message that restarts the turn", () =>
+  Effect.gen(function* () {
+    const { started, delivered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+      "message-instead-restart",
+      true,
+      false,
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = yield* startFirstTurn;
+      const requestId = yield* openLiveQuestion(threadId, started[0]!.rootNodeId, true);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("instead"),
+        threadId,
+        messageId: MessageId.make("message:instead"),
+        text: "why these?",
+        attachments: [],
+        modelSelection: runSelection,
+        dispatchMode: { type: "start_immediately" },
+        deliveryIntent: "steer",
+        insteadOfAnswering: requestId,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* worker.drain();
+      assert.deepEqual(delivered, ["respond: decline", "interrupt"]);
+      assert.equal(started[1]?.message.text, "why these?");
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect("leaves a question its provider cannot close open, and sends nothing", () =>
+  Effect.gen(function* () {
+    const { started, delivered, layer, startFirstTurn } =
+      yield* nextTurnSelectionHarness("message-instead-refused");
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = yield* startFirstTurn;
+      const requestId = yield* openLiveQuestion(threadId, started[0]!.rootNodeId, false);
+      const messageId = MessageId.make("message:instead");
+      for (const command of [
+        {
+          type: "message.dispatch",
+          commandId: CommandId.make("instead"),
+          threadId,
+          messageId,
+          text: "why these?",
+          attachments: [],
+          modelSelection: runSelection,
+          dispatchMode: { type: "start_immediately" },
+          deliveryIntent: "steer",
+          insteadOfAnswering: requestId,
+          createdBy: "user",
+          creationSource: "web",
+        },
+        {
+          type: "thread.user-input.dismiss",
+          commandId: CommandId.make("dismiss"),
+          threadId,
+          requestId,
+        },
+      ] as const) {
+        const error = yield* orchestrator.dispatch(command).pipe(Effect.flip);
+        assert.equal(
+          userFacingDispatchErrorMessage(error),
+          "This question needs an answer. Answer it or stop the turn.",
+        );
+      }
+      yield* worker.drain();
+      assert.deepEqual(delivered, []);
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(projection.runtimeRequests[0]?.status, "pending");
+      assert.isFalse(projection.messages.some((message) => message.id === messageId));
+    }).pipe(Effect.provide(layer));
+  }),
+);
 
 it.effect.each([
   { notice: "delegated task question", goal: null, steers: true },

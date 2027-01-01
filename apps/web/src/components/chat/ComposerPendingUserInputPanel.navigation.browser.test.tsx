@@ -19,6 +19,7 @@ vi.mock(import("../ChatMarkdown"), async (importOriginal) => ({
 import { act, fakeTimers, render } from "../../../test/render";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { makeThreadProjectionFixture } from "../../test-fixtures";
+import { questionAttachmentDraftId } from "../../questionAttachments";
 import { toastManager } from "../ui/toast";
 import { usePendingThreadRequests, usePendingUserInputDraft } from "./usePendingThreadRequests";
 
@@ -298,4 +299,133 @@ it("isolates drafts by environment, thread and request and discards only resolve
       index === 0 ? undefined : `Answer ${index}`,
     );
   }
+});
+
+it("reads ahead past unanswered questions, then returns to the skipped ones before submitting", async () => {
+  using _timers = fakeTimers();
+  await using _screen = await render(
+    <PendingRequestsProbe
+      environmentId={EnvironmentId.make("read-ahead-environment")}
+      projection={questionProjection(threadRef.threadId)}
+    />,
+  );
+  const answer = (index: number) =>
+    act(() => requests.onSelectActivePendingUserInputOption(`question-${index}`, "Incremental"));
+  const advance = () => act(() => requests.onAdvanceActivePendingUserInput());
+
+  await act(() => requests.onShowPendingUserInputQuestion(2));
+  expect(requests.activePendingProgress).toMatchObject({ questionIndex: 2, nextQuestionIndex: 0 });
+  await answer(2);
+  await advance();
+  expect(requests.activePendingQuestionIndex).toBe(0);
+  await answer(0);
+  await advance();
+  expect(requests.activePendingQuestionIndex).toBe(1);
+  await answer(1);
+  await advance();
+  expect(requests.activePendingProgress).toMatchObject({
+    questionIndex: 2,
+    nextQuestionIndex: null,
+    isComplete: true,
+  });
+});
+
+it("carries typed text between an answer and a message to the agent", async () => {
+  using _timers = fakeTimers();
+  const environmentId = EnvironmentId.make("message-environment");
+  const draftTarget = { environmentId, threadId: threadRef.threadId };
+  const message = () =>
+    useComposerDraftStore.getState().getComposerDraft(draftTarget)?.prompt ?? "";
+  const answer = () => requests.activePendingDraftAnswers["question-0"]?.customAnswer ?? "";
+  const switchTo = (messaging: boolean) => act(() => requests.onMessageAgentChange(messaging));
+  await using _screen = await render(
+    <PendingRequestsProbe
+      environmentId={environmentId}
+      projection={questionProjection(threadRef.threadId)}
+    />,
+  );
+  await act(() => requests.onChangeActivePendingUserInputCustomAnswer("question-0", "why split?"));
+  await switchTo(true);
+  expect([requests.messagingAgent, answer(), message()]).toEqual([true, "", "why split?"]);
+  await switchTo(false);
+  expect([requests.messagingAgent, answer(), message()]).toEqual([false, "why split?", ""]);
+
+  // Once edited it is the user's message, so switching back must not turn it into an answer.
+  await switchTo(true);
+  await act(() =>
+    useComposerDraftStore.getState().setPrompt(draftTarget, "why split? Do one thing."),
+  );
+  await switchTo(false);
+  expect([answer(), message()]).toEqual(["", "why split? Do one thing."]);
+
+  await switchTo(true);
+  await act(() => requests.onSelectActivePendingUserInputOption("question-0", "Incremental"));
+  expect(requests.messagingAgent).toBe(false);
+  expect(message()).toBe("why split? Do one thing.");
+});
+
+it("never turns a message to the agent into an answer the user can't see", async () => {
+  using _timers = fakeTimers();
+  using _toast = vi.spyOn(toastManager, "add");
+  const environmentId = EnvironmentId.make("hidden-answer-environment");
+  const draftTarget = { environmentId, threadId: threadRef.threadId };
+  const message = () => useComposerDraftStore.getState().getComposerDraft(draftTarget)?.prompt;
+  const typed = () => requests.activePendingDraftAnswers["question-0"]?.customAnswer ?? "";
+  await using _screen = await render(
+    <PendingRequestsProbe
+      environmentId={environmentId}
+      projection={questionProjection(threadRef.threadId)}
+    />,
+  );
+  for (const leave of [
+    () => requests.onMessageAgentChange(false),
+    () => requests.onSelectActivePendingUserInputOption("question-1", "Incremental"),
+  ]) {
+    await act(() => requests.onShowPendingUserInputQuestion(0));
+    await act(() => requests.onChangeActivePendingUserInputCustomAnswer("question-0", "why?"));
+    await act(() => requests.onMessageAgentChange(true));
+    await act(() => requests.onShowPendingUserInputQuestion(1));
+    await act(leave);
+    expect([requests.messagingAgent, typed(), message()]).toEqual([false, "", "why?"]);
+    useComposerDraftStore.getState().setPrompt(draftTarget, "");
+  }
+});
+
+it("moves an answer's files into the message with its text", async () => {
+  using _timers = fakeTimers();
+  const environmentId = EnvironmentId.make("files-environment");
+  const draftTarget = { environmentId, threadId: threadRef.threadId };
+  const questionTarget = questionAttachmentDraftId(
+    environmentId,
+    threadRef.threadId,
+    "first",
+    "question-0",
+  );
+  const store = useComposerDraftStore.getState();
+  await using _screen = await render(
+    <PendingRequestsProbe
+      environmentId={environmentId}
+      projection={questionProjection(threadRef.threadId)}
+    />,
+  );
+  const spec = (id: string, text: string) => ({
+    type: "file" as const,
+    id,
+    name: "spec.txt",
+    mimeType: "text/plain",
+    sizeBytes: 4,
+    file: new File([text], "spec.txt", { type: "text/plain" }),
+  });
+  await act(() => store.addFiles(draftTarget, [spec("old", "was ")]));
+  await act(() => requests.onChangeActivePendingUserInputCustomAnswer("question-0", "See this"));
+  await act(() => store.addFiles(questionTarget, [spec("spec", "spec")]));
+  await act(() => requests.onMessageAgentChange(true));
+  const moved = store.getComposerDraft(draftTarget);
+  expect(moved?.prompt).toContain("See this");
+  expect(moved?.files.map(({ id }) => id)).toEqual(["old", "spec"]);
+  expect(store.getComposerDraft(questionTarget)?.files ?? []).toEqual([]);
+
+  // Text alone must not go back while its file stays behind.
+  await act(() => requests.onMessageAgentChange(false));
+  expect(store.getComposerDraft(draftTarget)?.prompt).toContain("See this");
 });

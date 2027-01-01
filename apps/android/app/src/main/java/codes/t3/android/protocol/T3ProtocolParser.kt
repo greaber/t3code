@@ -1377,19 +1377,33 @@ object T3ProtocolParser {
             previous?.get("questions") is JsonArray -> previous
             else -> latest
         }
+        // Kept whole: a stored payload is parsed again when a newer one merges into it, and only the
+        // server's own last word, not the absence of one, may take a permission back.
         val capability = (latest["responseCapability"] ?: previous?.get("responseCapability")) as? JsonObject
         val message = JsonPrimitive("message")
-        if (item["responseMode"] != message &&
-            (capability?.get("type") == message || previous?.get("responseMode") == message)
-        ) {
-            return JsonObject(item + ("responseMode" to JsonPrimitive("message"))).toString()
+        val granted = buildMap {
+            if (capability?.get("type") == message || previous?.get("responseMode") == message) {
+                put("responseMode", message)
+            }
+            capability?.let { put("responseCapability", it) }
         }
-        return item.toString()
+        return JsonObject(item + granted).toString()
     }
 
-    internal fun canDismissQuestion(payloadJson: String): Boolean = runCatching {
-        json.parseToJsonElement(payloadJson).jsonObject["responseMode"] == JsonPrimitive("message")
-    }.getOrDefault(false)
+    /** The agent went on after asking and gets the answer as a message. */
+    internal fun isMessageQuestion(payloadJson: String): Boolean =
+        questionField(payloadJson, "responseMode") == JsonPrimitive("message")
+
+    /** The agent waits for an answer, but the question can also close without one. */
+    internal fun isDismissibleBlockingQuestion(payloadJson: String): Boolean =
+        !isMessageQuestion(payloadJson) &&
+            (questionField(payloadJson, "responseCapability") as? JsonObject)?.get("dismissible") == JsonPrimitive(true)
+
+    internal fun canDismissQuestion(payloadJson: String): Boolean =
+        isMessageQuestion(payloadJson) || isDismissibleBlockingQuestion(payloadJson)
+
+    private fun questionField(payloadJson: String, name: String): JsonElement? =
+        runCatching { json.parseToJsonElement(payloadJson).jsonObject[name] }.getOrNull()
 
     internal fun requestItemId(payloadJson: String): String? = runCatching {
         val item = json.parseToJsonElement(payloadJson).jsonObject

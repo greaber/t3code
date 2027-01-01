@@ -505,6 +505,7 @@ class T3SyncManager(private val appContext: Context) {
         targetRunId: String? = null,
         modelSelectionJson: String? = null,
         messageId: String = T3Commands.newMessageId(),
+        insteadOfAnswering: String? = null,
     ) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
@@ -518,6 +519,7 @@ class T3SyncManager(private val appContext: Context) {
             targetRunId = targetRunId,
             modelSelectionJson = modelSelectionJson,
             status = "pending",
+            insteadOfAnswering = insteadOfAnswering,
         )
         db.withTransaction {
             check(envId in activeEnvironmentIds.value && db.environments().getById(envId)?.enabled == true) {
@@ -613,14 +615,14 @@ class T3SyncManager(private val appContext: Context) {
         val envId = request.environmentId
         val threadId = request.threadId
         val questions = T3ProtocolParser.parseQuestionsFromPayload(request.payloadJson)
-        val messageMode = T3ProtocolParser.canDismissQuestion(request.payloadJson)
+        val messageMode = T3ProtocolParser.isMessageQuestion(request.payloadJson)
         db.withTransaction {
             check(envId in activeEnvironmentIds.value && db.environments().getById(envId)?.enabled == true) {
                 "This server is unavailable. Check Servers & Settings."
             }
             val current = db.pendingRequests().getById(envId, threadId, request.requestId)
             check(current?.kind == "user_input" && current.status == "pending" && questions.isNotEmpty() &&
-                T3ProtocolParser.canDismissQuestion(current.payloadJson) == messageMode &&
+                T3ProtocolParser.isMessageQuestion(current.payloadJson) == messageMode &&
                 T3ProtocolParser.parseQuestionsFromPayload(current.payloadJson) == questions
             ) { "The question changed. Review it before answering." }
             check(db.outbox().getAnswers(envId, threadId).none { it.answer?.requestId == request.requestId }) {

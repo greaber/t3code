@@ -83,7 +83,8 @@ export interface PendingUserInputProgress<Q extends UserInputQuestion = UserInpu
   resolvedAnswer: PendingUserInputAnswer | null;
   usingCustomAnswer: boolean;
   answeredQuestionCount: number;
-  isLastQuestion: boolean;
+  /** Where answering this question leads: the next one, then any skipped earlier, then `null` to submit. */
+  nextQuestionIndex: number | null;
   isComplete: boolean;
   canAdvance: boolean;
 }
@@ -152,8 +153,17 @@ export function derivePendingUserInputProgress<Q extends UserInputQuestion>(
   const customAnswer =
     activeQuestion?.allowCustomAnswer === false ? "" : (activeDraft?.customAnswer ?? "");
   const answeredQuestionCount = countAnsweredPendingUserInputQuestions(questions, draftAnswers);
-  const isLastQuestion =
-    questions.length === 0 ? true : normalizedQuestionIndex >= questions.length - 1;
+  const skippedQuestionIndex = questions.findIndex(
+    (question, index) =>
+      index !== normalizedQuestionIndex &&
+      buildPendingUserInputAnswers([question], draftAnswers) === null,
+  );
+  const nextQuestionIndex =
+    normalizedQuestionIndex < questions.length - 1
+      ? normalizedQuestionIndex + 1
+      : skippedQuestionIndex >= 0
+        ? skippedQuestionIndex
+        : null;
 
   return {
     questionIndex: normalizedQuestionIndex,
@@ -167,7 +177,7 @@ export function derivePendingUserInputProgress<Q extends UserInputQuestion>(
     usingCustomAnswer:
       (activeQuestion?.initialAnswer !== undefined ? customAnswer : customAnswer.trim()).length > 0,
     answeredQuestionCount,
-    isLastQuestion,
+    nextQuestionIndex,
     isComplete: buildPendingUserInputAnswers(questions, draftAnswers) !== null,
     canAdvance:
       activeQuestion !== null &&

@@ -31,6 +31,17 @@ export const usePendingUserInputAnswers = create<
   Record<string, Record<string, PendingUserInputDraftAnswer>>
 >(() => ({}));
 export const usePendingUserInputQuestionIndex = create<Record<string, number>>(() => ({}));
+/**
+ * Requests whose composer writes a message to the agent instead of an answer. `movedFrom` is the
+ * question whose typed answer became that message, when switching back can return all of it.
+ */
+export const usePendingUserInputMessageMode = create<
+  Record<string, { readonly movedFrom: string | null }>
+>(() => ({}));
+
+export function leavePendingUserInputMessageMode(requestKey: string): void {
+  usePendingUserInputMessageMode.setState(({ [requestKey]: _, ...others }) => others, true);
+}
 
 export function questionAttachmentDraftPrefix(
   environmentId: EnvironmentId,
@@ -184,26 +195,46 @@ function returnUnsentAnswersToThreadDraft(
   }
 
   const threadPrefix = questionAttachmentDraftPrefix(environmentId, threadId);
-  const preparingKeys = Object.keys(useQuestionAttachmentPreparation.getState().counts);
+  const keys = [
+    ...new Set([
+      ...Object.keys(useQuestionAttachmentPreparation.getState().counts),
+      ...Object.keys(store.draftsByThreadKey),
+    ]),
+  ];
   const otherRequestKeys = new Set(
-    resolvedQuestionDraftKeys(
-      [...preparingKeys, ...Object.keys(store.draftsByThreadKey)],
-      threadPrefix,
-      unansweredRequestIds,
-    ),
+    resolvedQuestionDraftKeys(keys, threadPrefix, unansweredRequestIds),
   );
-  const wasUnanswered = (key: string) => key.startsWith(threadPrefix) && !otherRequestKeys.has(key);
-  for (const key of preparingKeys.filter(wasUnanswered)) {
+  moveQuestionAttachmentsToThreadDraft(
+    target,
+    keys.filter((key) => key.startsWith(threadPrefix) && !otherRequestKeys.has(key)),
+  );
+}
+
+/** Returns whether the question drafts held any files or images, including ones still compressing. */
+export function moveQuestionAttachmentsToThreadDraft(
+  target: ScopedThreadRef,
+  questionKeys: ReadonlyArray<string>,
+  options?: { readonly allowDuplicates?: boolean },
+): boolean {
+  let preparing = false;
+  for (const key of questionKeys) {
+    const count = countPreparingComposerImages(key);
+    if (count === 0) continue;
+    preparing = true;
     movePreparingComposerImagesToThread(key, target);
+    // Once moved, an image no longer reports back here, and the question may stay open.
+    changeQuestionAttachmentPreparation(DraftId.make(key), -count);
   }
-  const questionDrafts = Object.entries(store.draftsByThreadKey).filter(([key]) =>
-    wasUnanswered(key),
-  );
+  const store = useComposerDraftStore.getState();
+  const questionDrafts = questionKeys.flatMap((key) => {
+    const draft = store.draftsByThreadKey[key];
+    return draft === undefined ? [] : [[key, draft] as const];
+  });
   const images = questionDrafts.flatMap(([, draft]) => draft.images);
   const files = questionDrafts.flatMap(([, draft]) => draft.files);
-  if (images.length === 0 && files.length === 0) return;
-  store.addImages(target, images);
-  store.addFiles(target, files);
+  if (images.length === 0 && files.length === 0) return preparing;
+  store.addImages(target, images, options);
+  store.addFiles(target, files, options);
   const moved = useComposerDraftStore.getState().getComposerDraft(target);
   const movedIds = new Set([...(moved?.images ?? []), ...(moved?.files ?? [])].map(({ id }) => id));
   // Only a mounted composer re-serializes images, so carry their saved copies for a reload.
@@ -213,6 +244,7 @@ function returnUnsentAnswersToThreadDraft(
     questionDrafts.flatMap(([, draft]) => draft.persistedAttachments),
   );
   for (const [key] of questionDrafts) clearQuestionAttachmentDraft(DraftId.make(key), movedIds);
+  return true;
 }
 
 // Resolution can come from anywhere: another device, an interrupt, the turn
@@ -226,6 +258,11 @@ onThreadRequestsResolved(({ environmentId, threadId, pendingRequestIds, unanswer
     true,
   );
   usePendingUserInputQuestionIndex.setState(
+    (existing) =>
+      pruneResolvedUserInputDrafts(existing, environmentId, threadId, pendingRequestIds),
+    true,
+  );
+  usePendingUserInputMessageMode.setState(
     (existing) =>
       pruneResolvedUserInputDrafts(existing, environmentId, threadId, pendingRequestIds),
     true,

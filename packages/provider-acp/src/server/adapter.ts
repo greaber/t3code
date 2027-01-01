@@ -307,6 +307,8 @@ export interface AcpAdapterV2UserInputRequest {
   readonly nativeItemId: string;
   readonly nativeRequestId: string;
   readonly questions: ReadonlyArray<OrchestrationV2UserInputQuestion>;
+  /** Null answers reach the agent as a refusal to answer, and its turn goes on. */
+  readonly dismissible?: boolean;
 }
 
 export interface AcpAdapterV2ExtensionContext {
@@ -7995,6 +7997,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             responseCapability: {
               type: "live",
               providerSessionId: input.providerSessionId,
+              ...(request.dismissible === true ? { dismissible: true } : {}),
             },
             createdAt: now,
             resolvedAt: null,
@@ -9124,6 +9127,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       nativeItemId: nativeRequestId,
                       nativeRequestId,
                       questions: form.questions,
+                      dismissible: true,
                     };
                   }),
                 transportRequestId,
