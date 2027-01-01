@@ -63,6 +63,8 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import codes.t3.android.R
+import codes.t3.android.T3Application
+import codes.t3.android.data.ProjectEntity
 import codes.t3.android.protocol.ProviderOption
 import codes.t3.android.protocol.ProviderOptionSelection
 import codes.t3.android.protocol.RpcFailureException
@@ -83,6 +85,17 @@ import codes.t3.android.ui.theme.T3Colors
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
+
+private const val PROJECT_PREVIEW_COUNT = 5
+
+internal fun List<ProjectEntity>.projectsForNewThread(envId: String, activity: Map<String, Long>) =
+    filter { it.environmentId == envId && it.archivedAt == null }
+        .sortedWith(compareByDescending<ProjectEntity> { it.pinnedAt }.thenByDescending { activity[it.projectId] })
+
+internal fun List<ProjectEntity>.projectPreview(selected: ProjectEntity?): List<ProjectEntity> {
+    val first = take(PROJECT_PREVIEW_COUNT)
+    return if (selected == null || selected in first) first else first.dropLast(1) + selected
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -108,9 +121,15 @@ fun NewThreadSheet(
         }
     }
 
-    val envProjects = remember(projects, selectedEnvId) {
-        projects.filter { it.environmentId == selectedEnvId && it.archivedAt == null }
+    // Take one snapshot per server so a run finishing doesn't move a project under the user's finger.
+    var activity by remember(selectedEnvId) { mutableStateOf<Map<String, Long>?>(null) }
+    LaunchedEffect(selectedEnvId) {
+        activity = (context.applicationContext as T3Application).home.projectActivity(selectedEnvId)
     }
+    val envProjects = remember(projects, selectedEnvId, activity) {
+        activity?.let { projects.projectsForNewThread(selectedEnvId, it) }.orEmpty()
+    }
+    var showAllProjects by remember(selectedEnvId) { mutableStateOf(false) }
     var selectedProjectId by remember(selectedEnvId) { mutableStateOf("") }
     LaunchedEffect(envProjects, selectedEnvId) {
         if (selectedProjectId.isBlank() || envProjects.none { it.projectId == selectedProjectId }) {
@@ -327,7 +346,7 @@ fun NewThreadSheet(
                 }
             }
 
-            if (envProjects.isEmpty()) {
+            if (activity != null && envProjects.isEmpty()) {
                 Text(
                     text = "No projects on ${selectedEnv?.label ?: "this server"} yet. Tap Add project to browse folders.",
                     style = MaterialTheme.typography.bodySmall,
@@ -338,13 +357,22 @@ fun NewThreadSheet(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    for (project in envProjects) {
+                    val visible = if (showAllProjects) envProjects else envProjects.projectPreview(selectedProject)
+                    for (project in visible) {
                         FilterChip(
                             selected = project.projectId == selectedProjectId,
                             enabled = canChangeDestination,
                             onClick = { selectedProjectId = project.projectId },
                             label = { Text(project.title) },
                         )
+                    }
+                    if (envProjects.size > PROJECT_PREVIEW_COUNT) {
+                        TextButton(onClick = { showAllProjects = !showAllProjects }) {
+                            Text(
+                                if (showAllProjects) stringResource(R.string.new_thread_fewer_projects)
+                                else stringResource(R.string.new_thread_all_projects, envProjects.size),
+                            )
+                        }
                     }
                 }
             }

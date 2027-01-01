@@ -7,6 +7,7 @@ import codes.t3.android.sync.withBadge
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -26,6 +27,22 @@ import org.junit.Test
 
 class ProtocolTests {
     private val json: Json = T3AuthClient.DefaultJson
+
+    @Test
+    fun undoRestoresTheInboxAnchorAndOrderWhileMoveToInboxUsesTheCurrentTime() {
+        val undo = T3Commands.undoSettleThread("thread", 1000)
+        assertEquals("thread.unsettle", undo.getValue("type").jsonPrimitive.content)
+        assertEquals("1970-01-01T00:00:01Z", undo.getValue("restoreUnsettledAt").jsonPrimitive.content)
+        assertEquals(JsonNull, T3Commands.undoSettleThread("thread", null).getValue("restoreUnsettledAt"))
+        assertTrue("restoreUnsettledAt" !in T3Commands.settleThread("thread", false))
+        assertEquals("a", T3Commands.pinThread("thread", true, "a").getValue("orderKey").jsonPrimitive.content)
+        val shell = T3ProtocolParser.parseThreadShell(
+            json.parseToJsonElement("""{"id":"thread","activeOrderKey":"k1"}""").jsonObject,
+        )!!
+        val restore = T3Commands.reorderActiveThread(shell.threadId, requireNotNull(shell.sidebar.activeOrderKey))
+        assertEquals("thread.active.reorder", restore.getValue("type").jsonPrimitive.content)
+        assertEquals("k1", restore.getValue("orderKey").jsonPrimitive.content)
+    }
 
     @Test
     fun threadListsKeepForksAndHideNestedAgentWork() {

@@ -11,6 +11,7 @@ import codes.t3.android.data.OutboxEntity
 import codes.t3.android.data.PendingRequestEntity
 import codes.t3.android.data.ProjectEntity
 import codes.t3.android.data.QueuedAnswer
+import codes.t3.android.data.SidebarInfo
 import codes.t3.android.data.T3Database
 import codes.t3.android.data.T3Preferences
 import codes.t3.android.data.ThreadItemEntity
@@ -678,6 +679,23 @@ class T3SyncManager(private val appContext: Context) {
 
     suspend fun toggleSettle(envId: String, threadId: String, settle: Boolean) {
         dispatchCommand(envId, T3Commands.settleThread(threadId, settle))
+    }
+
+    internal suspend fun undoSettle(
+        envId: String,
+        threadId: String,
+        pinned: Boolean,
+        before: SidebarInfo,
+        snoozeToRestore: () -> Long?,
+    ) {
+        dispatchCommand(envId, T3Commands.undoSettleThread(threadId, before.unsettledAt))
+        if (pinned) {
+            dispatchCommand(envId, T3Commands.pinThread(threadId, true, before.pinOrderKey))
+        } else if (before.activeOrderKey != null) {
+            dispatchCommand(envId, T3Commands.reorderActiveThread(threadId, before.activeOrderKey))
+        }
+        // Pinning clears the snooze, so check for a wake and restore it last.
+        if (before.snoozedUntil != null) snoozeToRestore()?.let { setSnooze(envId, threadId, it) }
     }
 
     /** Wakes the thread when [until] is null. */

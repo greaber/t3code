@@ -1,5 +1,6 @@
 package codes.t3.android.ui.home
 
+import codes.t3.android.data.SidebarInfo
 import codes.t3.android.data.ThreadListRow
 import codes.t3.android.protocol.ThreadRuntime
 import codes.t3.android.protocol.ThreadSuggestion
@@ -13,6 +14,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
@@ -46,25 +48,25 @@ internal fun ThreadListRow.needsAttention(underParent: Boolean = true): Boolean 
 
 private val questionKinds = setOf("user_input", "user_only")
 
-private val ThreadListRow.failureWokeThread: Boolean
-    get() = runtime == "failed" && (sidebar.snoozedAt == null || (sidebar.completedAt ?: updatedAt) > sidebar.snoozedAt)
+private fun ThreadListRow.failureWokeThread(since: Long?) =
+    runtime == "failed" && (since == null || (sidebar.completedAt ?: updatedAt) > since)
 
 internal fun ThreadListRow.hasUnseenScheduledWake(now: Long): Boolean {
     val until = sidebar.snoozedUntil ?: return false
     return settledOverride != "settled" && until <= now && until > (lastVisitedAt ?: 0L) &&
-        until > (sidebar.completedAt ?: 0L) && !failureWokeThread
+        until > (sidebar.completedAt ?: 0L) && !failureWokeThread(sidebar.snoozedAt)
 }
 
-private fun ThreadListRow.snoozed(now: Long, childRequest: Boolean): Boolean {
-    val until = sidebar.snoozedUntil ?: return false
+private fun ThreadListRow.snoozed(now: Long, childRequest: Boolean, snooze: SidebarInfo = sidebar): Boolean {
+    val until = snooze.snoozedUntil ?: return false
     if (until <= now || childRequest || sidebar.hasGuestRequest == true) return false
-    val since = sidebar.snoozedAt
+    val since = snooze.snoozedAt
     val askedAt = sidebar.inboxStatus?.askedAt
     if (askedAt != null && (since == null || askedAt > since)) return false
     if (hasPendingRequest && (pendingRequestKind !in questionKinds ||
             since == null || sidebar.questionAt == null || sidebar.questionAt > since)
     ) return false
-    return !failureWokeThread
+    return !failureWokeThread(since)
 }
 
 internal data class SidebarRow(
@@ -91,6 +93,11 @@ internal data class SidebarRow(
         thread.status !in setOf("interrupted", "cancelled") &&
         thread.lastVisitedAt != null && (thread.sidebar.completedAt ?: 0L) > thread.lastVisitedAt
 
+    // Test the original snooze against any activity that arrived while Undo was visible.
+    fun snoozeToRestore(before: SidebarInfo, now: Long): Long? = before.snoozedUntil?.takeIf {
+        thread.snoozed(now, childRequest, before) && canSnooze(now)
+    }
+
     /** Mirrors client-runtime's canSnooze: nothing here may be waiting to wake the thread at once. */
     fun canSnooze(now: Long): Boolean {
         val info = thread.sidebar
@@ -110,12 +117,21 @@ internal data class Sidebar(
     val nextChange: Long? = null,
     val connected: Set<String> = emptySet(),
     val offline: List<ThreadListRow> = emptyList(),
+    val loading: Boolean = false,
 ) {
     val listed = rows.filter { !it.nested && it.shelf != Shelf.Archived }
     val searchable = rows.filter { !it.moved }
     val attention = searchable.filter { it.needsAttention || it.asks }
 
     fun row(key: ThreadKey) = rows.find { it.thread.key == key }
+
+    fun projectActivity(envId: String): Map<String, Long> = buildMap {
+        for ((thread) in rows) {
+            if (thread.environmentId != envId || thread.archivedAt != null) continue
+            val activity = thread.sidebar.activityAt ?: thread.updatedAt
+            put(thread.projectId, maxOf(get(thread.projectId) ?: 0L, activity))
+        }
+    }
 
     fun needsYou(open: ThreadKey) = NeedsYou(
         need = row(open)?.takeIf { it.shelf == Shelf.NeedsYou }?.let {
@@ -294,5 +310,7 @@ internal class HomeThreads(sync: T3SyncManager, scope: CoroutineScope) {
             } while (true)
         }
         .flowOn(Dispatchers.Default)
-        .stateIn(scope, SharingStarted.Lazily, Sidebar())
+        .stateIn(scope, SharingStarted.Lazily, Sidebar(loading = true))
+
+    suspend fun projectActivity(envId: String) = sidebar.first { !it.loading }.projectActivity(envId)
 }

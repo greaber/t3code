@@ -61,6 +61,11 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -97,6 +102,7 @@ import codes.t3.android.protocol.SnoozePresetSetting
 import codes.t3.android.protocol.snoozeWakeLabel
 import codes.t3.android.protocol.snoozeWakeLabels
 import codes.t3.android.sync.T3SyncManager
+import codes.t3.android.ui.thread.SettleUndo
 import codes.t3.android.ui.thread.ThreadActions
 import codes.t3.android.ui.thread.ThreadKey
 import codes.t3.android.ui.components.copyToClipboard
@@ -104,6 +110,7 @@ import codes.t3.android.ui.components.formatRelativeTime
 import codes.t3.android.ui.palette.CommandPaletteSheet
 import codes.t3.android.ui.theme.T3Colors
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
@@ -150,6 +157,27 @@ internal fun HomeScreen(
     var childrenOf by remember { mutableStateOf<ThreadKey?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val snackbars = remember { SnackbarHostState() }
+    val undo = actions.settleUndo
+    LaunchedEffect(undo) {
+        if (undo == null) return@LaunchedEffect
+        try {
+            val result = snackbars.showSnackbar(
+                context.getString(R.string.thread_settled),
+                context.getString(R.string.thread_undo),
+                duration = SnackbarDuration.Short,
+            )
+            if (result == SnackbarResult.ActionPerformed && actions.settleUndo === undo) {
+                actions.changeSettlement(undo.key) {
+                    syncManager.undoSettle(undo.key.environmentId, undo.key.threadId, undo.pinned, undo.sidebar) {
+                        home.sidebar.value.row(undo.key)?.snoozeToRestore(undo.sidebar, System.currentTimeMillis())
+                    }
+                }
+            }
+        } finally {
+            if (actions.settleUndo === undo) actions.dismissUndo(undo.key)
+        }
+    }
 
     var selectedFilter by rememberSaveable { mutableStateOf(ThreadFilter.All) }
     var searchOpen by rememberSaveable { mutableStateOf(false) }
@@ -285,6 +313,16 @@ internal fun HomeScreen(
 
     Scaffold(
         containerColor = T3Colors.Background,
+        snackbarHost = {
+            SnackbarHost(snackbars) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    containerColor = T3Colors.SurfaceHover,
+                    contentColor = T3Colors.Foreground,
+                    actionColor = T3Colors.Accent,
+                )
+            }
+        },
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -540,27 +578,30 @@ internal fun HomeScreen(
                                     onClick = { onOpenThread(thread.environmentId, thread.threadId) },
                                     onCopyId = { copyToClipboard(context, "thread ID", thread.threadId) },
                                     onTogglePin = {
+                                        actions.dismissUndo(thread.key)
                                         actions.perform("Could not confirm the pin change.") {
                                             syncManager.togglePin(thread.environmentId, thread.threadId, thread.pinnedAt == null)
                                         }
                                     },
                                     onToggleSettle = {
-                                        actions.perform("Could not confirm the settled state change.") {
-                                            syncManager.toggleSettle(
-                                                thread.environmentId,
-                                                thread.threadId,
-                                                thread.settledOverride != "settled",
-                                            )
+                                        val settle = thread.settledOverride != "settled"
+                                        val before = if (settle) {
+                                            SettleUndo(thread.key, thread.pinnedAt != null, thread.sidebar, row.shelf)
+                                        } else null
+                                        actions.changeSettlement(thread.key, before, onSettled = { scope.isActive }) {
+                                            syncManager.toggleSettle(thread.environmentId, thread.threadId, settle)
                                         }
                                     },
                                     snoozePresets = syncManager.snoozePresets,
                                     latestRow = { home.sidebar.value.row(thread.key) },
                                     onSnooze = { until ->
+                                        actions.dismissUndo(thread.key)
                                         actions.perform("Could not confirm the snooze change.") {
                                             syncManager.setSnooze(thread.environmentId, thread.threadId, until)
                                         }
                                     },
                                     onToggleArchive = {
+                                        actions.dismissUndo(thread.key)
                                         actions.perform("Could not confirm the archive state change.") {
                                             syncManager.toggleArchive(
                                                 thread.environmentId,
@@ -851,7 +892,10 @@ internal fun ThreadRowCard(
                 },
             )
             DropdownMenuItem(
-                text = { Text(if (thread.settledOverride == "settled") "Move to Inbox" else "Settle") },
+                text = {
+                    val settled = thread.settledOverride == "settled"
+                    Text(stringResource(if (settled) R.string.thread_move_to_inbox else R.string.thread_settle))
+                },
                 leadingIcon = { Icon(Icons.Outlined.CheckCircle, null, Modifier.size(18.dp)) },
                 onClick = {
                     menuExpanded = false

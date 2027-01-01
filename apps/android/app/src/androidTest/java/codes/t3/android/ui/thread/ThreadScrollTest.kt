@@ -62,6 +62,7 @@ class ThreadScrollTest {
                         syncManager = app.syncManager,
                         scrollPositions = positions,
                         onBack = {},
+                        onSettled = { false },
                         onOpenDiff = { _, _ -> },
                         onOpenFiles = { _, _, _ -> },
                     )

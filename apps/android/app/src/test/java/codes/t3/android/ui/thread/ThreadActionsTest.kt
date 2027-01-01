@@ -2,6 +2,7 @@ package codes.t3.android.ui.thread
 
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import codes.t3.android.data.SidebarInfo
 import codes.t3.android.protocol.ThreadSuggestion
 import codes.t3.android.protocol.UserQuestion
 import kotlinx.coroutines.CancellationException
@@ -84,6 +85,44 @@ class ThreadActionsTest {
         actions.retainEnvironments(setOf("personal"))
         assertEquals(TextFieldValue(), actions.value(first))
         assertEquals("different", actions.value(other).text)
+    }
+
+    @Test fun settlementRequiresConfirmationAndLocksOnlyTheSubmittedThread() = runTest {
+        val receipt = CompletableDeferred<Unit>()
+        val undo = SettleUndo(first, true, SidebarInfo(pinOrderKey = "z"), null)
+        var returnedHome = 0
+        fun returnHome(): Boolean {
+            returnedHome++
+            return true
+        }
+        repeat(2) { actions.changeSettlement(first, undo, ::returnHome) { receipt.await() } }
+        runCurrent()
+        assertTrue(actions.isChangingSettlement(first))
+        assertTrue(actions.isSettling(first))
+        assertFalse(actions.isChangingSettlement(other))
+        assertEquals(0, returnedHome)
+        assertEquals(null, actions.settleUndo)
+        receipt.complete(Unit)
+        runCurrent()
+        assertEquals(1, returnedHome)
+        actions.dismissUndo(other)
+        assertEquals(undo, actions.settleUndo)
+        actions.changeSettlement(first) {}
+        assertTrue(actions.isChangingSettlement(first))
+        assertFalse(actions.isSettling(first))
+        assertEquals(null, actions.settleUndo)
+        runCurrent()
+        actions.changeSettlement(first, undo, onSettled = { false }) {}
+        runCurrent()
+        assertEquals(null, actions.settleUndo)
+        actions.changeSettlement(first, undo, ::returnHome) {
+            throw codes.t3.android.sync.CommandQueuedOffline()
+        }
+        runCurrent()
+        assertEquals(1, returnedHome)
+        assertEquals(null, actions.settleUndo)
+        assertFalse(actions.isChangingSettlement(first))
+        assertTrue(errors.single().contains("Queued offline"))
     }
 
     @Test fun discussingAWatcherSuggestionKeepsBothDraftsAndNeverCopiesAProposedInstruction() {
