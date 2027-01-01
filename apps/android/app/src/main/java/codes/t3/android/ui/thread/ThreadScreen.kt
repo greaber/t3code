@@ -367,7 +367,9 @@ internal fun ThreadScreen(
     val availableTarget = runtime.steerTarget(
         synced = syncStatus == null && canSendHere,
         stopping = stopping,
-        waiting = pendingRequests.isNotEmpty() || thread?.hasPendingRequest == true,
+        // A steer closes the blocking question, so only other requests keep the agent from reading it.
+        waiting = if (blockingQuestionId != null) pendingRequests.size > 1
+            else pendingRequests.isNotEmpty() || thread?.hasPendingRequest == true,
         compacting = runtime.activeRunId in timeline.compacting,
         policy = synced?.steering?.takeIf { it.instanceId == thread?.providerInstanceId },
     )
@@ -725,7 +727,7 @@ internal fun ThreadScreen(
                         val mode = if (isLive) activeDispatchMode else "start_immediately"
                         val target = steerTargetRunId
                         val replacedQuestion = blockingQuestionId.takeIf { mode == "steer_active" }
-                        actions.send(key) { text ->
+                        actions.send(key, replacedQuestion) { text ->
                             syncManager.sendMessage(
                                 envId = envId,
                                 threadId = threadId,
@@ -841,7 +843,10 @@ internal fun ThreadScreen(
                     submitting = actions.isResponding(key, req.requestId),
                     questionDraft = { actions.questionDraft(key, req.requestId, it) },
                     onDismissQuestion = {
-                        submit { syncManager.dismissUserInput(envId, threadId, req.requestId) }
+                        submit {
+                            syncManager.dismissUserInput(envId, threadId, req.requestId)
+                            actions.returnAnswers(key, req.requestId)
+                        }
                     },
                     onReload = { syncManager.reloadThread(envId, threadId) },
                     onApprove = { decision ->
@@ -1860,6 +1865,14 @@ private fun ThreadComposerBar(
         }
 
         AudioPreview(audio, audioModel, sendingAudio)
+        // The placeholder says so too, but typing hides it.
+        if (replacesQuestion && activeDispatchMode == "steer_active" && !audio.hasAudio && value.text.isNotBlank()) {
+            Text(
+                stringResource(R.string.thread_steer_closes_question),
+                color = T3Colors.Warning,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Bottom,

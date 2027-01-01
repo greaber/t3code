@@ -1377,18 +1377,22 @@ object T3ProtocolParser {
             previous?.get("questions") is JsonArray -> previous
             else -> latest
         }
-        val capability = (latest["responseCapability"] ?: previous?.get("responseCapability")) as? JsonObject
+        val latestCapability = latest["responseCapability"] as? JsonObject
+        val capability = latestCapability ?: previous?.get("responseCapability") as? JsonObject
         val message = JsonPrimitive("message")
         val dismissible = JsonPrimitive(true)
         val granted = buildMap {
             if (capability?.get("type") == message || previous?.get("responseMode") == message) {
                 put("responseMode", message)
             }
-            if (capability?.get("dismissible") == dismissible || previous?.get("dismissible") == dismissible) {
+            // A restarted server can take this back. Only a turn item, which never says, keeps the stored value.
+            if (capability?.get("dismissible") == dismissible ||
+                (latestCapability == null && previous?.get("dismissible") == dismissible)
+            ) {
                 put("dismissible", dismissible)
             }
         }
-        return JsonObject(item + granted).toString()
+        return JsonObject(item - "dismissible" + granted).toString()
     }
 
     /** The agent went on after asking and gets the answer as a message. */

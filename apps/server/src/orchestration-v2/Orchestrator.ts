@@ -13016,15 +13016,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return yield* dispatchMessage(command, events, effects);
       }
       const closing = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
+      const sending = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
       yield* closeUserInputUnanswered(command, request, "decline", events, closing);
-      const closingEffects = yield* Ref.get(closing);
-      if (session?.capabilities.turns.activeSteeringRefusedWhileAwaitingUser === true) {
-        yield* Ref.update(effects, (existing) => [...existing, ...closingEffects]);
-        return yield* dispatchMessage(command, events, effects);
-      }
-      // The agent goes on as soon as its question closes, so the message must already be there.
-      const cancelled = yield* dispatchMessage(command, events, effects);
-      yield* Ref.update(effects, (existing) => [...existing, ...closingEffects]);
+      const cancelled = yield* dispatchMessage(command, events, sending);
+      const close = yield* Ref.get(closing);
+      const send = yield* Ref.get(sending);
+      // The agent goes on as soon as its question closes, so a steer must already be there. A
+      // restart instead takes the open question down with the turn, so the question closes first.
+      const sendsFirst =
+        send.some((effect) => effect.request.type === "provider-turn.steer") &&
+        session?.capabilities.turns.activeSteeringRefusedWhileAwaitingUser !== true;
+      yield* Ref.update(effects, (existing) => [
+        ...existing,
+        ...(sendsFirst ? [...send, ...close] : [...close, ...send]),
+      ]);
       return cancelled;
     },
   );

@@ -19,6 +19,7 @@ vi.mock(import("../ChatMarkdown"), async (importOriginal) => ({
 import { act, fakeTimers, render } from "../../../test/render";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { makeThreadProjectionFixture } from "../../test-fixtures";
+import { questionAttachmentDraftId } from "../../questionAttachments";
 import { toastManager } from "../ui/toast";
 import { usePendingThreadRequests, usePendingUserInputDraft } from "./usePendingThreadRequests";
 
@@ -361,4 +362,72 @@ it("carries typed text between an answer and a message to the agent", async () =
   await act(() => requests.onSelectActivePendingUserInputOption("question-0", "Incremental"));
   expect(requests.messagingAgent).toBe(false);
   expect(message()).toBe("why split? Do one thing.");
+});
+
+it("never turns a message to the agent into an answer the user can't see", async () => {
+  using _timers = fakeTimers();
+  using _toast = vi.spyOn(toastManager, "add");
+  const environmentId = EnvironmentId.make("hidden-answer-environment");
+  const draftTarget = { environmentId, threadId: threadRef.threadId };
+  const message = () => useComposerDraftStore.getState().getComposerDraft(draftTarget)?.prompt;
+  const typed = () => requests.activePendingDraftAnswers["question-0"]?.customAnswer ?? "";
+  await using _screen = await render(
+    <PendingRequestsProbe
+      environmentId={environmentId}
+      projection={questionProjection(threadRef.threadId)}
+    />,
+  );
+  for (const leave of [
+    () => requests.onMessageAgentChange(false),
+    () => requests.onSelectActivePendingUserInputOption("question-1", "Incremental"),
+  ]) {
+    await act(() => requests.onShowPendingUserInputQuestion(0));
+    await act(() => requests.onChangeActivePendingUserInputCustomAnswer("question-0", "why?"));
+    await act(() => requests.onMessageAgentChange(true));
+    await act(() => requests.onShowPendingUserInputQuestion(1));
+    await act(leave);
+    expect([requests.messagingAgent, typed(), message()]).toEqual([false, "", "why?"]);
+    useComposerDraftStore.getState().setPrompt(draftTarget, "");
+  }
+});
+
+it("moves an answer's files into the message with its text", async () => {
+  using _timers = fakeTimers();
+  const environmentId = EnvironmentId.make("files-environment");
+  const draftTarget = { environmentId, threadId: threadRef.threadId };
+  const questionTarget = questionAttachmentDraftId(
+    environmentId,
+    threadRef.threadId,
+    "first",
+    "question-0",
+  );
+  const store = useComposerDraftStore.getState();
+  await using _screen = await render(
+    <PendingRequestsProbe
+      environmentId={environmentId}
+      projection={questionProjection(threadRef.threadId)}
+    />,
+  );
+  await act(() => requests.onChangeActivePendingUserInputCustomAnswer("question-0", "See this"));
+  await act(() =>
+    store.addFiles(questionTarget, [
+      {
+        type: "file",
+        id: "spec",
+        name: "spec.txt",
+        mimeType: "text/plain",
+        sizeBytes: 4,
+        file: new File(["spec"], "spec.txt", { type: "text/plain" }),
+      },
+    ]),
+  );
+  await act(() => requests.onMessageAgentChange(true));
+  const moved = store.getComposerDraft(draftTarget);
+  expect(moved?.prompt).toContain("See this");
+  expect(moved?.files.map(({ id }) => id)).toEqual(["spec"]);
+  expect(store.getComposerDraft(questionTarget)?.files ?? []).toEqual([]);
+
+  // Text alone must not go back while its file stays behind.
+  await act(() => requests.onMessageAgentChange(false));
+  expect(store.getComposerDraft(draftTarget)?.prompt).toContain("See this");
 });

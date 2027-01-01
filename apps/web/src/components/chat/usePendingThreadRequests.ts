@@ -1,6 +1,7 @@
 import { msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import {
   AuthOrchestrationOperateScope,
@@ -50,6 +51,7 @@ import {
 } from "../../pendingUserInput";
 import {
   leavePendingUserInputMessageMode,
+  moveQuestionAttachmentsToThreadDraft,
   questionAttachmentDraftId,
   usePendingUserInputAnswers,
   usePendingUserInputMessageMode,
@@ -612,21 +614,29 @@ export function usePendingThreadRequests(input: {
   const onMessageAgentChange = (messaging: boolean) => {
     const mode = usePendingUserInputMessageMode.getState()[activePendingRequestKey];
     if (!activePendingUserInput || messaging === (mode !== undefined)) return;
+    const question = readPendingUserInputDraft(draftScope).activePendingProgress?.activeQuestion;
     if (messaging) {
-      const question = readPendingUserInputDraft(draftScope).activePendingProgress?.activeQuestion;
+      let movedFrom: string | null = null;
       // A form field's text is its value, not something written to the agent.
-      const moved =
-        question != null &&
-        question.initialAnswer === undefined &&
-        moveCustomAnswerToThreadDraft(activePendingUserInput.requestId, question.id);
-      if (moved) onChangeActivePendingUserInputCustomAnswer(question.id, "");
-      usePendingUserInputMessageMode.setState({
-        [activePendingRequestKey]: { movedFrom: moved ? question.id : null },
-      });
+      if (question && question.initialAnswer === undefined && activeThreadId) {
+        const { requestId } = activePendingUserInput;
+        if (moveCustomAnswerToThreadDraft(requestId, question.id)) {
+          onChangeActivePendingUserInputCustomAnswer(question.id, "");
+          movedFrom = question.id;
+        }
+        const movedFiles = moveQuestionAttachmentsToThreadDraft(
+          scopeThreadRef(environmentId, activeThreadId),
+          [questionAttachmentDraftId(environmentId, activeThreadId, requestId, question.id)],
+        );
+        // Returning only the text would separate it from its files.
+        if (movedFiles) movedFrom = null;
+      }
+      usePendingUserInputMessageMode.setState({ [activePendingRequestKey]: { movedFrom } });
       return;
     }
     leavePendingUserInputMessageMode(activePendingRequestKey);
-    if (!mode?.movedFrom) return;
+    // On another question the returned text would be an answer the user can't see.
+    if (!mode?.movedFrom || mode.movedFrom !== question?.id) return;
     const key = `${activePendingRequestKey}:${mode.movedFrom}`;
     const text = displacedAnswers.current.findLast(
       (entry) => entry.draft === displacedDraftKey && entry.key === key,
@@ -644,10 +654,17 @@ export function usePendingThreadRequests(input: {
     if (!activePendingUserInput) {
       return;
     }
-    onMessageAgentChange(false);
+    // A message being written stays one. It may come from another question, which it would answer.
+    const setsMessageAside =
+      activePendingRequestKey in usePendingUserInputMessageMode.getState() &&
+      Boolean(useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.prompt);
+    leavePendingUserInputMessageMode(activePendingRequestKey);
     // The option replaces the custom answer. Anything typed there is the
     // user's text, so it goes back to the thread draft instead of vanishing.
-    if (moveCustomAnswerToThreadDraft(activePendingUserInput.requestId, questionId)) {
+    if (
+      moveCustomAnswerToThreadDraft(activePendingUserInput.requestId, questionId) ||
+      setsMessageAside
+    ) {
       toastManager.add({
         type: "info",
         title: m(msg("Your typed text was set aside")),

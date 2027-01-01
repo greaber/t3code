@@ -13,6 +13,7 @@
     <string name="thread_output_previous">Previous page</string>
     <string name="thread_output_next">Next page</string>
     <string name="thread_dismiss_question">Dismiss</string>
+    <string name="thread_steer_closes_question">Sending closes the question above without an answer.</string>
     <string name="new_thread_reasoning_effort">Reasoning effort</string>
     <string name="new_thread_provider_default_effort">Provider default</string>
     <string name="audio_record">Record audio</string>

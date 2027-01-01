@@ -27,7 +27,8 @@ interface PendingUserInputPanelProps {
   respondingRequestIds: RuntimeRequestId[];
   answers: Record<string, PendingUserInputDraftAnswer>;
   questionIndex: number;
-  /** The composer writes a message to the agent, not an answer. */
+  /** Offers a message to the agent in place of an answer; `messagingAgent` says it is being written. */
+  canMessageAgent: boolean;
   messagingAgent: boolean;
   onMessageAgentChange: (messaging: boolean) => void;
   onShowQuestion: (questionIndex: number) => void;
@@ -44,6 +45,7 @@ export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserIn
   respondingRequestIds,
   answers,
   questionIndex,
+  canMessageAgent,
   messagingAgent,
   onMessageAgentChange,
   onShowQuestion,
@@ -65,6 +67,7 @@ export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserIn
       isResponding={respondingRequestIds.includes(activePrompt.requestId)}
       answers={answers}
       questionIndex={questionIndex}
+      canMessageAgent={canMessageAgent}
       messagingAgent={messagingAgent}
       onMessageAgentChange={onMessageAgentChange}
       onShowQuestion={onShowQuestion}
@@ -83,6 +86,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   isResponding,
   answers,
   questionIndex,
+  canMessageAgent,
   messagingAgent,
   onMessageAgentChange,
   onShowQuestion,
@@ -97,7 +101,8 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   isResponding: boolean;
   answers: Record<string, PendingUserInputDraftAnswer>;
   questionIndex: number;
-  /** The composer writes a message to the agent, not an answer. */
+  /** Offers a message to the agent in place of an answer; `messagingAgent` says it is being written. */
+  canMessageAgent: boolean;
   messagingAgent: boolean;
   onMessageAgentChange: (messaging: boolean) => void;
   onShowQuestion: (questionIndex: number) => void;
@@ -386,13 +391,19 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
           </ComposerBanner.Body>
         </ComposerBanner.Scroll>
       </CollapsiblePanel>
-      {prompt.dismissible ? (
+      {canMessageAgent ? (
         <ToggleGroup
           aria-label={gt("What you write below")}
           className="ms-5.5 me-4 mt-1 mb-1.5"
           value={[messagingAgent ? "message" : "answer"]}
           onValueChange={([mode]) => {
-            if (mode !== undefined) onMessageAgentChange(mode === "message");
+            if (mode === undefined) return;
+            // The answers must not go out behind a user who has just turned to the message.
+            if (autoAdvanceTimerRef.current !== null) {
+              window.clearTimeout(autoAdvanceTimerRef.current);
+              autoAdvanceTimerRef.current = null;
+            }
+            onMessageAgentChange(mode === "message");
           }}
           disabled={responseDisabled}
         >

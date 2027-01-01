@@ -556,8 +556,13 @@ class ProtocolTests {
         assertEquals(listOf(false, true, false),
             listOf(live, dismissible, message).map(T3ProtocolParser::isDismissibleBlockingQuestion))
         // A later turn item carries no capability, so the stored permission stays.
-        assertEquals(dismissible,
-            T3ProtocolParser.questionPayload(turn, json.parseToJsonElement(dismissible).jsonObject))
+        val stored = json.parseToJsonElement(dismissible).jsonObject
+        assertEquals(dismissible, T3ProtocolParser.questionPayload(turn, stored))
+        // A restarted server can no longer close it.
+        val lost = json.parseToJsonElement(
+            """{"id":"req:abc","kind":"user_input","status":"pending","responseCapability":{"type":"not_resumable","reason":"gone"}}""",
+        ).jsonObject
+        assertEquals(false, T3ProtocolParser.canDismissQuestion(T3ProtocolParser.questionPayload(lost, stored)))
     }
 
     @Test

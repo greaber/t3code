@@ -33,7 +33,7 @@ export const usePendingUserInputAnswers = create<
 export const usePendingUserInputQuestionIndex = create<Record<string, number>>(() => ({}));
 /**
  * Requests whose composer writes a message to the agent instead of an answer. `movedFrom` is the
- * question whose typed answer became that message, so switching back can return it.
+ * question whose typed answer became that message, when switching back can return all of it.
  */
 export const usePendingUserInputMessageMode = create<
   Record<string, { readonly movedFrom: string | null }>
@@ -195,24 +195,36 @@ function returnUnsentAnswersToThreadDraft(
   }
 
   const threadPrefix = questionAttachmentDraftPrefix(environmentId, threadId);
-  const preparingKeys = Object.keys(useQuestionAttachmentPreparation.getState().counts);
+  const keys = [
+    ...new Set([
+      ...Object.keys(useQuestionAttachmentPreparation.getState().counts),
+      ...Object.keys(store.draftsByThreadKey),
+    ]),
+  ];
   const otherRequestKeys = new Set(
-    resolvedQuestionDraftKeys(
-      [...preparingKeys, ...Object.keys(store.draftsByThreadKey)],
-      threadPrefix,
-      unansweredRequestIds,
-    ),
+    resolvedQuestionDraftKeys(keys, threadPrefix, unansweredRequestIds),
   );
-  const wasUnanswered = (key: string) => key.startsWith(threadPrefix) && !otherRequestKeys.has(key);
-  for (const key of preparingKeys.filter(wasUnanswered)) {
-    movePreparingComposerImagesToThread(key, target);
-  }
-  const questionDrafts = Object.entries(store.draftsByThreadKey).filter(([key]) =>
-    wasUnanswered(key),
+  moveQuestionAttachmentsToThreadDraft(
+    target,
+    keys.filter((key) => key.startsWith(threadPrefix) && !otherRequestKeys.has(key)),
   );
+}
+
+/** Returns whether the question drafts held any files or images, including ones still compressing. */
+export function moveQuestionAttachmentsToThreadDraft(
+  target: ScopedThreadRef,
+  questionKeys: ReadonlyArray<string>,
+): boolean {
+  const preparing = questionKeys.some((key) => countPreparingComposerImages(key) > 0);
+  for (const key of questionKeys) movePreparingComposerImagesToThread(key, target);
+  const store = useComposerDraftStore.getState();
+  const questionDrafts = questionKeys.flatMap((key) => {
+    const draft = store.draftsByThreadKey[key];
+    return draft === undefined ? [] : [[key, draft] as const];
+  });
   const images = questionDrafts.flatMap(([, draft]) => draft.images);
   const files = questionDrafts.flatMap(([, draft]) => draft.files);
-  if (images.length === 0 && files.length === 0) return;
+  if (images.length === 0 && files.length === 0) return preparing;
   store.addImages(target, images);
   store.addFiles(target, files);
   const moved = useComposerDraftStore.getState().getComposerDraft(target);
@@ -224,6 +236,7 @@ function returnUnsentAnswersToThreadDraft(
     questionDrafts.flatMap(([, draft]) => draft.persistedAttachments),
   );
   for (const [key] of questionDrafts) clearQuestionAttachmentDraft(DraftId.make(key), movedIds);
+  return true;
 }
 
 // Resolution can come from anywhere: another device, an interrupt, the turn

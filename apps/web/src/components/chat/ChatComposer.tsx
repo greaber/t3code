@@ -424,6 +424,7 @@ export interface ChatComposerProps {
   attachmentUploadsCapabilityKnown: boolean;
   supportsAttachmentUploads: boolean;
   supportsQuestionAttachments: boolean;
+  supportsMessageInsteadOfAnswer: boolean;
   maxFileAttachmentBytes: number | null;
   routeKind: "server" | "draft";
   routeThreadRef: ScopedThreadRef;
@@ -663,6 +664,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     onDismissActivePendingUserInput,
     onShowPendingUserInputQuestion,
     onMessageAgentChange,
+    supportsMessageInsteadOfAnswer,
     onChangeActivePendingUserInputCustomAnswer,
     onProviderModelSelect,
     onOpenProviderSetup,
@@ -709,25 +711,35 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   useLayoutEffect(() => {
     onHeldRequestIdsChange(heldRequestIds);
   }, [heldRequestIds, onHeldRequestIdsChange]);
-  const shownPendingApprovalIds = pendingApprovals
-    .map((approval) => approval.requestId)
-    .filter((requestId) => !heldRequestIds.has(requestId));
-  const activePendingApproval =
-    incomingPendingApproval && !heldRequestIds.has(incomingPendingApproval.requestId)
-      ? incomingPendingApproval
-      : null;
-  const holdingUserInput = incomingPendingUserInputs[0]
-    ? heldRequestIds.has(incomingPendingUserInputs[0].requestId)
-    : false;
-  const shownUserInput = holdingUserInput ? undefined : incomingPendingUserInputs[0];
-  const messagingAgent = shownUserInput !== undefined && incomingMessagingAgent;
+  const isEditingQueuedMessage = editingQueuedAttachments !== null;
+  const shownUserInput =
+    incomingPendingUserInputs[0] && !heldRequestIds.has(incomingPendingUserInputs[0].requestId)
+      ? incomingPendingUserInputs[0]
+      : undefined;
+  const canMessageAgent =
+    supportsMessageInsteadOfAnswer &&
+    shownUserInput?.dismissible === true &&
+    !isEditingQueuedMessage;
+  const messagingAgent = canMessageAgent && incomingMessagingAgent;
+  const insteadOfAnswering = messagingAgent ? shownUserInput.requestId : null;
   // From here on, an open question the composer isn't answering is as good as none.
   const answering = shownUserInput !== undefined && !messagingAgent;
   const pendingUserInputs = answering ? incomingPendingUserInputs : [];
   const activePendingProgress = answering ? incomingPendingProgress : null;
   const activePendingIsResponding = answering && incomingPendingIsResponding;
+  // A message in place of answers is not feedback on an approval open beside the question.
+  const shownPendingApprovalIds = messagingAgent
+    ? []
+    : pendingApprovals
+        .map((approval) => approval.requestId)
+        .filter((requestId) => !heldRequestIds.has(requestId));
+  const activePendingApproval =
+    incomingPendingApproval &&
+    !messagingAgent &&
+    !heldRequestIds.has(incomingPendingApproval.requestId)
+      ? incomingPendingApproval
+      : null;
   const isLiteralPendingAnswer = activePendingProgress?.activeQuestion?.initialAnswer !== undefined;
-  const isEditingQueuedMessage = editingQueuedAttachments !== null;
   const applyThreadModelPick = useApplyThreadModelPick();
   const composerDraft = useComposerThreadDraft(composerDraftTarget);
   const composerDraftTargetKeyRef = useRef("");
@@ -931,6 +943,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const queuingTurn =
     queueEnvironmentLabel !== null &&
     !questionAttachmentTarget &&
+    !messagingAgent &&
     shownPendingApprovalIds.length === 0 &&
     !isEditingQueuedMessage;
   const fileCapabilityBlockReason =
@@ -3877,7 +3890,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       },
       getSendContext: () => ({
         answeringPendingUserInput: activePendingProgress !== null,
-        insteadOfAnswering: messagingAgent ? (shownUserInput?.requestId ?? null) : null,
+        insteadOfAnswering,
         shownPendingApprovalIds,
         prompt: promptRef.current,
         images: composerImagesRef.current,
@@ -3934,6 +3947,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       isEditingQueuedMessage,
       composerCursor,
       activePendingProgress,
+      insteadOfAnswering,
       shownPendingApprovalIds,
       composerTerminalContexts,
       insertComposerDraftTerminalContext,
@@ -4113,6 +4127,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     }
                     answers={activePendingDraftAnswers}
                     questionIndex={activePendingQuestionIndex}
+                    canMessageAgent={canMessageAgent}
                     messagingAgent={messagingAgent}
                     onMessageAgentChange={(messaging) => {
                       onMessageAgentChange(messaging);

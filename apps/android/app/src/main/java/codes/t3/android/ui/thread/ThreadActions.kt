@@ -76,7 +76,18 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
 
     fun isSending(key: ThreadKey) = sending[key] == true
 
-    fun send(key: ThreadKey, enqueue: suspend (String) -> Unit) {
+    /** A question that closed unanswered gives the text typed into it back to the message box. */
+    fun returnAnswers(key: ThreadKey, requestId: String) {
+        val answer = answers.remove(key to requestId) ?: return
+        val typed = answer.questions.mapNotNull { question ->
+            answer.custom.value[question.id]?.takeIf { it.isNotBlank() && it != question.initialAnswer }
+        }
+        if (typed.isEmpty()) return
+        val text = (listOf(value(key).text.trimEnd()).filter(String::isNotEmpty) + typed).joinToString("\n\n")
+        edit(key, TextFieldValue(text, TextRange(text.length)))
+    }
+
+    fun send(key: ThreadKey, replacedQuestion: String? = null, enqueue: suspend (String) -> Unit) {
         val draft = drafts[key] ?: return
         if (draft.text.isBlank() || isSending(key)) return
         sending[key] = true
@@ -84,6 +95,7 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
             try {
                 enqueue(draft.text.trim())
                 if (drafts[key]?.text == draft.text) drafts.remove(key)
+                replacedQuestion?.let { returnAnswers(key, it) }
             } finally {
                 sending.remove(key)
             }

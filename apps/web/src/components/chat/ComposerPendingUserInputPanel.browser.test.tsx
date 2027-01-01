@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
-import { render } from "../../../test/render";
+import { act, fakeTimers, render } from "../../../test/render";
 import type { PendingUserInput } from "../../session-logic";
 import { Select, SelectTrigger } from "../ui/select";
 import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
@@ -35,6 +35,7 @@ function panel(onToggleOption: (questionId: string, optionValue: string) => void
       respondingRequestIds={[]}
       answers={{}}
       questionIndex={0}
+      canMessageAgent={false}
       messagingAgent={false}
       onMessageAgentChange={vi.fn()}
       onShowQuestion={vi.fn()}
@@ -197,6 +198,7 @@ it("pages through unanswered questions and offers a way out of them", async () =
       respondingRequestIds={[]}
       answers={{}}
       questionIndex={questionIndex}
+      canMessageAgent
       messagingAgent={false}
       onMessageAgentChange={onMessageAgentChange}
       onShowQuestion={onShowQuestion}
@@ -228,4 +230,39 @@ it("pages through unanswered questions and offers a way out of them", async () =
     screen.getByRole("button", { name: "Dismiss all questions without answering" }),
   );
   expect(onDismiss).toHaveBeenCalledWith(prompt.requestId);
+});
+
+it("does not submit a picked option after the user turns to a message", async () => {
+  using _timers = fakeTimers();
+  const onAdvance = vi.fn();
+  await using screen = await render(
+    <ComposerPendingUserInputPanel
+      pendingUserInputs={[
+        {
+          ...prompt,
+          dismissible: true,
+          questions: [{ ...prompt.questions[0]!, multiSelect: false }],
+        },
+      ]}
+      cwd={undefined}
+      threadRef={threadRef}
+      respondingRequestIds={[]}
+      answers={{}}
+      questionIndex={0}
+      canMessageAgent
+      messagingAgent={false}
+      onMessageAgentChange={vi.fn()}
+      onShowQuestion={vi.fn()}
+      onToggleOption={vi.fn()}
+      onAdvance={onAdvance}
+      onDismiss={vi.fn()}
+    />,
+  );
+  const click = (name: string | RegExp) =>
+    act(() => (screen.getByRole("button", { name }).element() as HTMLButtonElement).click());
+  await click(/Incremental/);
+  await act(() => vi.advanceTimersByTime(100));
+  await click("Message the agent");
+  await act(() => vi.advanceTimersByTime(1000));
+  expect(onAdvance).not.toHaveBeenCalled();
 });

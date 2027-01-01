@@ -3,6 +3,7 @@ package codes.t3.android.ui.thread
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import codes.t3.android.protocol.ThreadSuggestion
+import codes.t3.android.protocol.UserQuestion
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -44,6 +45,26 @@ class ThreadActionsTest {
         actions.respond(first, "q") {}
         runCurrent()
         assertTrue(draft(first, "q").custom.value.isEmpty())
+    }
+
+    @Test fun textTypedIntoAQuestionThatClosesUnansweredReturnsToTheMessageBox() = runTest {
+        val questions = listOf(UserQuestion("a", "", "First?"), UserQuestion("b", "", "Second?"))
+        fun type(id: String) = actions.questionDraft(first, id, questions).apply {
+            custom.value = mapOf("a" to "my answer", "b" to " ")
+        }
+        type("dismissed")
+        actions.edit(first, TextFieldValue("Already here"))
+        actions.respond(first, "dismissed") { actions.returnAnswers(first, "dismissed") }
+        runCurrent()
+        assertEquals("Already here\n\nmy answer", actions.value(first).text)
+
+        // The sent message leaves the box before the unsent answer comes back to it.
+        type("replaced")
+        actions.edit(first, TextFieldValue("Why these?"))
+        actions.send(first, "replaced") { assertEquals("Why these?", it) }
+        runCurrent()
+        assertEquals("my answer", actions.value(first).text)
+        assertEquals("", actions.value(other).text)
     }
 
     @Test fun switchingThreadsDoesNotChangeAQueuedDraftIntoASteer() {

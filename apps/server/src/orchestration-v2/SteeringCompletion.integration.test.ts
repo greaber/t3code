@@ -628,7 +628,7 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
   const steered: string[] = [];
   const steeredSelections: Array<ModelSelection | undefined> = [];
   const interrupted: ProviderTurnId[] = [];
-  /** Steers and question responses, in the order the provider got them. */
+  /** Steers, interrupts and question responses, in the order the provider got them. */
   const delivered: string[] = [];
   const capabilities = {
     ...CodexProviderCapabilitiesV2,
@@ -724,6 +724,7 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
           interruptTurn: ({ providerTurnId }) =>
             Effect.sync(() => {
               interrupted.push(providerTurnId);
+              delivered.push("interrupt");
             }).pipe(
               Effect.andThen(interruptTurn),
               Effect.andThen(
@@ -911,6 +912,40 @@ it.effect.each([
         assert.deepEqual(delivered, [...order, "steer: one more thing"]);
       }).pipe(Effect.provide(layer));
     }),
+);
+
+// An interrupt takes the open question down, so closing it afterwards would report a failed answer.
+it.effect("closes the question before a message that restarts the turn", () =>
+  Effect.gen(function* () {
+    const { started, delivered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+      "message-instead-restart",
+      true,
+      false,
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = yield* startFirstTurn;
+      const requestId = yield* openLiveQuestion(threadId, started[0]!.rootNodeId, true);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("instead"),
+        threadId,
+        messageId: MessageId.make("message:instead"),
+        text: "why these?",
+        attachments: [],
+        modelSelection: runSelection,
+        dispatchMode: { type: "start_immediately" },
+        deliveryIntent: "steer",
+        insteadOfAnswering: requestId,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* worker.drain();
+      assert.deepEqual(delivered, ["respond: decline", "interrupt"]);
+      assert.equal(started[1]?.message.text, "why these?");
+    }).pipe(Effect.provide(layer));
+  }),
 );
 
 it.effect("leaves a question its provider cannot close open, and sends nothing", () =>
