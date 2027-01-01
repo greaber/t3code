@@ -1,7 +1,19 @@
 import {
+  threadRuntimeIsActive,
+  type EnvironmentThreadShell,
+} from "@t3tools/client-runtime/state/models";
+import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
+import {
+  threadInboxFacts,
+  type ThreadInboxFact,
+} from "@t3tools/client-runtime/state/thread-inbox-status";
+import {
   effectiveSnoozed,
   type ThreadSnoozeShell,
 } from "@t3tools/client-runtime/state/thread-settled";
+import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+
+import type { SidebarThreadStatus } from "./Sidebar.logic";
 
 export type ThreadNotificationKind = "input" | "completion";
 
@@ -19,12 +31,83 @@ export function threadNeedsNotificationAttention(
   );
 }
 
+export interface ThreadNews {
+  /** When the run ended or the last reported wait ran out, in epoch ms. */
+  readonly at: number;
+  readonly kind: "asks" | "overdue" | "completed";
+  /** Changes when the user is asked something or a wait runs out, even in the same words as before. */
+  readonly key: string;
+  /** Background work goes on, so more runs can end with the same news. */
+  readonly background: boolean;
+}
+
+/**
+ * What a thread whose run ended has for the user. Null while it only waits or background work goes
+ * on, as its card then says; a question or an overdue wait doesn't wait for that work to end.
+ */
+export function threadNews(
+  thread: EnvironmentThreadShell,
+  status: SidebarThreadStatus,
+  nowMs: number,
+): ThreadNews | null {
+  const endedAt = Date.parse(thread.latestRun?.completedAt ?? "");
+  if (
+    thread.latestRun?.status !== "completed" ||
+    threadRuntimeIsActive(thread.runtime) ||
+    !Number.isFinite(endedAt)
+  ) {
+    return null;
+  }
+  const facts = notificationFacts(thread, status, nowMs);
+  const asks = facts.some(({ kind }) => kind === "ask");
+  const overdueAt = facts.some(({ kind }) => kind === "overdue")
+    ? Math.max(
+        ...(thread.inboxStatus?.waitingFor ?? [])
+          .map(({ until }) => Date.parse(until))
+          .filter((until) => until <= nowMs),
+      )
+    : null;
+  const background =
+    status !== "ready" ||
+    thread.remoteWorking === true ||
+    monitorHoldsWakeCompletion(thread.source);
+  const waits = isThreadWorking(thread, nowMs) && thread.source.suggestion == null;
+  if (!asks && overdueAt === null && (background || waits)) return null;
+  return {
+    at: Math.max(endedAt, overdueAt ?? 0),
+    kind: asks ? "asks" : overdueAt !== null && overdueAt > endedAt ? "overdue" : "completed",
+    key: JSON.stringify([facts, thread.inboxStatus?.askedAt, overdueAt]),
+    background,
+  };
+}
+
+/** The lines of the thread's card that its notification repeats: not what it still waits for. */
+export function notificationFacts(
+  thread: EnvironmentThreadShell,
+  status: SidebarThreadStatus,
+  nowMs: number,
+): ReadonlyArray<ThreadInboxFact> {
+  if (
+    status === "approval" ||
+    status === "request" ||
+    status === "failed" ||
+    status === "limited"
+  ) {
+    return [];
+  }
+  return threadInboxFacts(thread, nowMs).filter(({ kind }) =>
+    status === "input"
+      ? kind === "ask"
+      : kind === "ask" || kind === "overdue" || kind === "follow-up" || kind === "ready",
+  );
+}
+
 export interface ThreadNotificationObservation {
   /** Status and request key, or status and run without a request, while the thread needs attention. */
   readonly attention: string | null;
   /** The pending request's id, when it has one; null whenever attention is. */
   readonly requestId: string | null;
-  /** Present only after the latest run and work it was waiting on have ended. */
+  /** When the latest run failed or the thread last had news; null while neither needs the user. */
   readonly completedAt: number | null;
 }
 
