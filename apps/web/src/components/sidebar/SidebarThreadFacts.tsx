@@ -119,18 +119,18 @@ export function SidebarThreadFacts(props: {
                     }}
                     onDoubleClick={(event) => event.stopPropagation()}
                     onPointerDown={(event) => event.stopPropagation()}
-                    className="group/dismiss relative mt-px size-3.5 shrink-0 cursor-pointer rounded-sm outline-none after:absolute after:-inset-1 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+                    className="group/dismiss relative mt-px size-3.5 shrink-0 cursor-pointer rounded-sm outline-none after:absolute after:-inset-x-1.5 after:-inset-y-0.5 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
                   />
                 }
               >
                 {/* The cross takes the icon's place on hover, and stays where nothing can hover. */}
                 <Icon
                   aria-hidden
-                  className="hidden size-3.5 any-hover:block group-any-hover/sidebar-row:hidden group-focus-visible/dismiss:hidden"
+                  className="hidden size-3.5 [@media(any-hover:hover)]:block group-any-hover/sidebar-row:hidden group-focus-visible/dismiss:hidden"
                 />
                 <XIcon
                   aria-hidden
-                  className="size-3.5 any-hover:hidden group-any-hover/sidebar-row:block group-focus-visible/dismiss:block"
+                  className="size-3.5 [@media(any-hover:hover)]:hidden group-any-hover/sidebar-row:block group-focus-visible/dismiss:block"
                 />
               </SharedTooltipTrigger>
             )}

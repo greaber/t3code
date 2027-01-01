@@ -19,7 +19,7 @@ const MAX_LINES = 5;
 export const ThreadInboxStatusInput = Schema.Struct({
   asks: Schema.Array(Line).check(Schema.isMaxLength(MAX_LINES)).annotate({
     description:
-      "What is stuck until the user answers, decides or acts. One each, clear without opening the thread. Leave out what an open question prompt, secret card or approval already asks. Their next message clears these.",
+      "What the user must answer, decide or do before work can go on. One each, clear without opening the thread. Leave out what an open question prompt, secret card or approval already asks. Their next message clears these.",
   }),
   waitingFor: Schema.Array(
     Schema.Struct({
@@ -27,7 +27,7 @@ export const ThreadInboxStatusInput = Schema.Struct({
         description: 'Completes "Waiting for: …", such as "the import fix from Billing cleanup".',
       }),
       hours: Schema.Finite.check(Schema.isBetween({ minimum: 0.1, maximum: 336 })).annotate({
-        description: "Latest you expect it, in hours. Then the user is told it's overdue.",
+        description: "Latest you expect it, in hours. Then the row says overdue.",
       }),
     }),
   )
@@ -55,7 +55,6 @@ export const setThreadInboxStatus = Effect.fn("ThreadInboxStatus.set")(function*
   input: ThreadInboxStatusInput,
 ) {
   const threads = yield* ThreadManagement.ThreadManagementService;
-  const { thread } = yield* threads.getThreadRecords(threadId, []);
   const now = yield* DateTime.now;
   const id = yield* SecureRandom.SecureRandom.pipe(Effect.flatMap((random) => random.uuidV4()));
   const status: Omit<OrchestrationV2InboxStatus, "askedAt"> = {
@@ -68,11 +67,15 @@ export const setThreadInboxStatus = Effect.fn("ThreadInboxStatus.set")(function*
       .filter(({ what }) => what !== ""),
     followUps: cleanAll(input.followUps),
   };
-  yield* threads.dispatch({
+  const { storedEvents } = yield* threads.dispatch({
     type: "thread.inbox-status.set",
     commandId: CommandId.make(`command:thread-inbox-status:${id}`),
     threadId,
     status,
   });
-  return thread.dismissedInboxLines?.map(({ text }) => text) ?? [];
+  return storedEvents.flatMap(({ event }) =>
+    event.type === "thread.metadata-updated"
+      ? (event.payload.dismissedInboxLines ?? []).map(({ text }) => text)
+      : [],
+  );
 });

@@ -3,6 +3,7 @@ package codes.t3.android.ui.thread
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import codes.t3.android.data.SidebarInfo
+import codes.t3.android.protocol.InboxLine
 import codes.t3.android.protocol.ThreadSuggestion
 import codes.t3.android.protocol.UserQuestion
 import kotlinx.coroutines.CancellationException
@@ -123,6 +124,22 @@ class ThreadActionsTest {
         assertEquals(null, actions.settleUndo)
         assertFalse(actions.isChangingSettlement(first))
         assertTrue(errors.single().contains("Queued offline"))
+    }
+
+    @Test fun onlyTheLastActionCanBeUndoneAndNotAfterLeavingTheList() = runTest {
+        val settled = SettleUndo(first, true, SidebarInfo(), null)
+        val line = DismissedLine(other, InboxLine(InboxLine.Kind.FollowUp, "Tidy up"))
+        actions.changeSettlement(first, settled) {}
+        runCurrent()
+        actions.dismissLine(line) {}
+        runCurrent()
+        assertEquals(null to line, actions.settleUndo to actions.dismissed)
+        actions.changeSettlement(first, settled) {}
+        runCurrent()
+        assertEquals(settled to null, actions.settleUndo to actions.dismissed)
+        actions.dismissLine(line, onDismissed = { false }) {}
+        runCurrent()
+        assertEquals(settled to null, actions.settleUndo to actions.dismissed)
     }
 
     @Test fun discussingAWatcherSuggestionKeepsBothDraftsAndNeverCopiesAProposedInstruction() {

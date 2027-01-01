@@ -107,7 +107,7 @@ const handlers = {
       return dismissed.length === 0
         ? {}
         : {
-            note: `The user dismissed these, so they were left out: ${dismissed.map((line) => `"${line}"`).join(", ")}. Don't list them again, even reworded, unless something new makes them matter.`,
+            note: `The user dismissed these: ${dismissed.map((line) => `"${line}"`).join(", ")}. Exact repeats were left out. If you just listed one in other words, set the row again without it. Don't list them again unless something new makes them matter.`,
           };
     }),
   ),

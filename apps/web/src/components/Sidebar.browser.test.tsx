@@ -638,6 +638,10 @@ describe("dismissing a line of a thread's card", () => {
   it("offers a cross on what the agent asks or recommends, where the user and server can use it", async () => {
     await using _viewport = await useDesktopViewport();
     using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
     const web = project("web");
     const thread = {
       ...threadShell(web.id, 0),
@@ -686,6 +690,15 @@ describe("dismissing a line of a thread's card", () => {
     await using screen = await render(sidebar, { router: "/" });
     const crosses = screen.getByRole("button", crossed);
     await expect.element(crosses.first()).toBeVisible();
+    // The cross takes the icon's place only while the pointer is on the card, the cross included.
+    const icons = [...crosses.first().element().querySelectorAll("svg")];
+    const shown = () => icons.map((icon) => getComputedStyle(icon).display !== "none");
+    await userEvent.hover(screen.getByRole("button", { name: "New thread" }));
+    expect(shown()).toEqual([true, false]);
+    await userEvent.hover(screen.getByText("Thread 0", { exact: true }));
+    expect(shown()).toEqual([false, true]);
+    await userEvent.hover(crosses.first());
+    expect(shown()).toEqual([false, true]);
     expect(crosses.elements().map((cross) => cross.getAttribute("aria-label"))).toEqual([
       "Dismiss: For you: Which order?",
       "Dismiss: Follow-up: Tidy up",

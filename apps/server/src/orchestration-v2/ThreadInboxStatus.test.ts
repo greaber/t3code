@@ -9,6 +9,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
@@ -266,9 +267,8 @@ it.effect("the user takes lines off the card and brings them back", () =>
       assert.deepEqual((yield* act("dismiss", "ask", "And when?")).inboxStatus, offer);
       const unknown = yield* act("dismiss", "follow-up", "And when?");
       assert.deepEqual(unknown.inboxStatus, offer);
-      // Nothing is left to offer, so the finished thread is ready to settle.
-      const empty = { asks: [], waitingFor: [], followUps: [], askedAt: null };
-      assert.deepEqual((yield* act("dismiss", "follow-up", "Tidy up")).inboxStatus, empty);
+      // Nothing is left, but the work it asked about isn't done, so it isn't ready to settle either.
+      assert.isUndefined((yield* act("dismiss", "follow-up", "Tidy up")).inboxStatus);
 
       // The last one dismissed comes back first, so each returns to its place.
       yield* act("restore", "follow-up", "Tidy up");
@@ -277,9 +277,10 @@ it.effect("the user takes lines off the card and brings them back", () =>
       assert.deepEqual(after.inboxStatus, before.inboxStatus);
       assert.deepEqual(after.updatedAt, before.updatedAt);
 
-      // A card that only asked is empty, not ready to settle.
-      yield* set({ asks: ["Which order?"] });
-      assert.isUndefined((yield* act("dismiss", "ask", "Which order?")).inboxStatus);
+      // Finished work whose last follow-up goes is ready to settle.
+      yield* set({ followUps: ["Tidy up"] });
+      const ready = { asks: [], waitingFor: [], followUps: [], askedAt: null };
+      assert.deepEqual((yield* act("dismiss", "follow-up", "Tidy up")).inboxStatus, ready);
     }),
   ),
 );
@@ -309,13 +310,19 @@ it.effect("tells the agent once what the user dismissed, and leaves it out until
       yield* dismiss("four", "follow-up", "Tidy up");
       yield* set({ asks: ["Which order?"] });
       assert.isUndefined((yield* shell).inboxStatus);
-      yield* threads.dispatch({
+      const lateUndo = threads.dispatch({
         type: "thread.inbox-line.restore",
         commandId: CommandId.make("late-undo"),
         threadId,
         line: line("follow-up", "Tidy up"),
       });
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(lateUndo)));
       assert.isUndefined((yield* shell).inboxStatus);
+      // Calling a dismissed ask optional doesn't bring it back either.
+      yield* set({ asks: ["Install the update"] });
+      yield* dismiss("five", "ask", "Install the update");
+      assert.deepEqual(yield* set({ followUps: ["Install the update"] }), ["Install the update"]);
+      assert.deepEqual((yield* shell).inboxStatus?.followUps, []);
     }),
   ),
 );

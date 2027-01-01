@@ -557,9 +557,10 @@ it("asks at once while subagents work, and again only for something new", async 
     // A subagent returned, and its run ended with the same question.
     [3, { asks: ["Which order?"], askedAt: "2026-09-13T07:00:02.000Z" }, working, 1],
     [4, { asks: ["Which order?"], askedAt: "2026-09-13T07:00:04.000Z" }, working, 2],
+    [5, { asks: ["Which order?", "When?"], askedAt: "2026-09-13T07:00:05.000Z" }, working, 3],
     // The user took a line off the card, which is no news to them.
-    [5, { asks: [] }, working, 2],
-    [6, { asks: ["Which order?"], askedAt: "2026-09-13T07:00:06.000Z" }, {}, 3],
+    [6, { asks: ["Which order?"], askedAt: "2026-09-13T07:00:05.000Z" }, working, 3],
+    [7, { asks: ["Which order?"], askedAt: "2026-09-13T07:00:05.000Z" }, {}, 4],
   ] as const;
   for (const [second, inboxStatus, fields, count] of steps) {
     state.shells.set("one", reported(second, inboxStatus, fields));

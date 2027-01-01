@@ -75,6 +75,7 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -615,7 +616,7 @@ internal fun HomeScreen(
                                         }
                                     },
                                     onDismissLine = { line ->
-                                        actions.dismissLine(DismissedLine(thread.key, line)) {
+                                        actions.dismissLine(DismissedLine(thread.key, line), onDismissed = { scope.isActive }) {
                                             syncManager.setLineDismissed(thread.environmentId, thread.threadId, line, true)
                                         }
                                     },
@@ -868,7 +869,9 @@ internal fun ThreadRowCard(
                 )
             }
             row.facts.forEach { fact ->
-                FactLine(fact, onDismiss = thread.dismissibleLine(fact)?.let { line -> { onDismissLine(line) } })
+                key(fact) {
+                    FactLine(fact, onDismiss = thread.dismissibleLine(fact)?.let { line -> { onDismissLine(line) } })
+                }
             }
 
             val opened = thread.sidebar.lastOpenedAt?.takeIf { row.shelf <= Shelf.Working }?.let { openedLabel(it, now) }

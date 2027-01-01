@@ -192,7 +192,7 @@ import {
   decideGuestShareCommand,
   type GuestShareCommand,
 } from "./GuestShareDecider.ts";
-import { dismissInboxLine, restoreInboxLine, withoutDismissedLines } from "./inboxLines.ts";
+import { dismissInboxLine, restoreInboxLine, setInboxLines } from "./inboxLines.ts";
 import { inboxStatusWithoutAsks, reopenSettledThread } from "./reopenSettledThread.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import { withCommandMetrics } from "../observability/Metrics.ts";
@@ -5584,11 +5584,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return restoreInboxLine(thread, command.line);
         // Nor is what the agent records about its thread; the turn it belongs to already is.
         case "thread.inbox-status.set": {
-          const status = withoutDismissedLines(thread, command.status);
+          const { status, dismissedInboxLines } = setInboxLines(thread, command.status);
           return {
             ...thread,
             inboxStatus: status && { ...status, askedAt: inboxAskedAt(thread, status.asks, now) },
-            dismissedInboxLines: undefined,
+            dismissedInboxLines,
           };
         }
         case "thread.unsnooze": {
@@ -6107,6 +6107,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           };
       }
     })();
+    if (command.type === "thread.inbox-line.restore" && updatedThread === thread) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "The agent has updated the card since.",
+      });
+    }
     if (command.type === "thread.pull-request-watch.checks-reopen") {
       if (updatedThread === thread) return;
       yield* emit(

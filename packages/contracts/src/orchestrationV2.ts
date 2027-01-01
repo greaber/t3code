@@ -668,6 +668,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
         /** Its place among the card's asks or follow-ups. */
         index: NonNegativeInt,
         askedAt: Schema.NullOr(IsoDateTime),
+        /** The agent's last call left this out and said so, which ends the undo. */
+        told: Schema.Boolean,
       })),
     ),
   ),

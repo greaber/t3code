@@ -96,10 +96,14 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
     var dismissed by mutableStateOf<DismissedLine?>(null)
         private set
 
-    fun dismissLine(line: DismissedLine, dismiss: suspend () -> Unit) {
+    fun dismissLine(line: DismissedLine, onDismissed: () -> Boolean = { true }, dismiss: suspend () -> Unit) {
         perform("Could not dismiss the line.") {
             dismiss()
-            dismissed = line
+            if (onDismissed()) {
+                // Only the last action can be undone, or its snackbar would wait behind the other one.
+                settleUndo = null
+                dismissed = line
+            }
         }
     }
 
@@ -126,7 +130,10 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
         perform("Could not confirm the settled state change.") {
             try {
                 change()
-                if (undo != null && onSettled()) settleUndo = undo
+                if (undo != null && onSettled()) {
+                    dismissed = null
+                    settleUndo = undo
+                }
             } finally {
                 changingSettlement.remove(key)
             }
