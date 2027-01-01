@@ -223,6 +223,16 @@ class ThreadStopsTest {
         assertEquals(listOf("root"), delivered)
     }
 
+    @Test fun aFailureDoesNotRepeatTheQuestionAfterwards() {
+        see(0, running)
+        for (now in listOf(1_000L, 9_000L)) see(now, asking(1_000))
+        val failed = asking(10_000) { copy(sidebarStatus = "failed") }.copy(status = "failed")
+        for (now in listOf(10_000L, 19_000L)) see(now, failed)
+        assertEquals("the question, then the failure", 2, delivered.size)
+        for (now in listOf(20_000L, 29_000L)) see(now, asking(20_000))
+        assertEquals("another subagent returned", 2, delivered.size)
+    }
+
     @Test fun aQuestionBehindAnotherRequestStillAlertsOnceThatIsGone() {
         val guest = asking(1_000) { copy(hasGuestRequest = true) }.copy(threadId = "guest")
         val approval = asking(1_000).copy(threadId = "approval", hasPendingRequest = true, pendingRequestKind = "command_approval")

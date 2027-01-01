@@ -41,7 +41,7 @@ private val SidebarRow.lines: List<String>
     }
 
 /** Changes when the user is asked something or a wait runs out, even in the same words as before. */
-private data class News(val asks: List<String>?, val followUps: List<String>?, val askedAt: Long?, val overdueAt: Long?)
+private data class News(val asks: List<String>, val followUps: List<String>, val askedAt: Long?, val overdueAt: Long?)
 
 /** A request with an alert of its own, which doesn't say what the thread's agent recorded. */
 private val SidebarRow.hasRequest
@@ -112,7 +112,7 @@ internal class ThreadStops {
             }
             val deadline = previous.deadline?.takeIf { previous.pending == end } ?: (now + STOP_GRACE_MS)
             if (deadline <= now) {
-                seen[key] = Seen(end, said = row.news)
+                seen[key] = Seen(end, said = row.news ?: previous.said)
                 // Each subagent that returns ends another run, which repeats the same question.
                 if (!row.background || row.news != previous.said) notify(row)
             } else {
