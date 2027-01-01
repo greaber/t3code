@@ -20,13 +20,16 @@ private val SidebarRow.stoppedAt get() = maxOf(thread.sidebar.completedAt ?: 0L,
 
 private val SidebarRow.overdueIsNews get() = (overdueAt ?: 0L) > (thread.sidebar.completedAt ?: 0L)
 
+/** The status can arrive before the rest of the thread's row, so it alone doesn't tell that the run has ended. */
+private val SidebarRow.runCompleted get() = thread.status == "completed" && thread.sidebar.completedAt != null
+
 private val SidebarRow.background get() = remoteWorking || waiting || thread.runtime == "idle"
 
 /** Work goes on, and nothing needs the user before it ends. A question or an overdue wait does. */
 private val SidebarRow.held: Boolean
     get() {
         // Background work can also read as idle while a run goes on.
-        val needsUser = thread.status == "completed" && (asks || overdueAt != null)
+        val needsUser = runCompleted && (asks || overdueAt != null)
         return thread.sidebar.quietStop == true && !overdueIsNews || background && !needsUser ||
             thread.runtime !in setOf("completed", "failed", "idle")
     }
@@ -50,12 +53,11 @@ private val SidebarRow.hasRequest
 
 /**
  * From what the agent recorded, because a snoozed card has no lines. Null while the user can't know it from
- * an alert yet: until the run has ended, and while a request comes first. The status can arrive before the
- * rest of the thread's row, so it alone doesn't tell that the run has ended.
+ * an alert yet: until the run has ended, and while a request comes first.
  */
 private val SidebarRow.news: News?
     get() = thread.sidebar.inboxStatus
-        .takeIf { thread.status == "completed" && thread.sidebar.completedAt != null && !hasRequest }
+        .takeIf { runCompleted && !hasRequest }
         ?.let { News(it.asks, it.followUps, it.askedAt, overdueAt) }
 
 private fun SidebarRow.stopSilenced(end: Long): Boolean {

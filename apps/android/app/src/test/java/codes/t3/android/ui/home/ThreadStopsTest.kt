@@ -223,6 +223,20 @@ class ThreadStopsTest {
         assertEquals(listOf("root"), delivered)
     }
 
+    @Test fun anOverdueWaitAlertsOnceIfTheStatusArrivesBeforeTheRestOfTheRow() {
+        fun late(end: Long?) = done(1).says(wait).let { it.copy(sidebar = it.sidebar.copy(sidebarStatus = "idle", completedAt = end)) }
+        for (end in listOf(49_000L, 59_500L)) {
+            delivered.clear()
+            val stops = ThreadStops()
+            fun at(now: Long, row: ThreadListRow) =
+                stops.observe(order.arrange(listOf(row), routes, routes.activeIds, now), now) { delivered.add(it.thread.threadId) }
+            at(0, running)
+            for (now in listOf(50_000L, 53_000L, 59_000L)) at(now, late(null))
+            for (now in listOf(60_000L, 66_000L, 75_000L)) at(now, late(end))
+            assertEquals("the run ended at $end", listOf("root"), delivered)
+        }
+    }
+
     @Test fun aFailureDoesNotRepeatTheQuestionAfterwards() {
         see(0, running)
         for (now in listOf(1_000L, 9_000L)) see(now, asking(1_000))
