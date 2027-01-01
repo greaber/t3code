@@ -195,12 +195,16 @@ export function startThreadNotifications(
     const body = requester
       ? m(msg("{child} (in {parent})", { child: requester.title, parent: thread.title }))
       : thread.title;
-    const lines =
-      news?.facts.map((fact) => inboxFactText(fact, m)) ??
-      (status === "input" ? ((requester ?? thread).pendingQuestions ?? []) : []);
     const target = requester
       ? { environmentId: requester.environmentId, threadId: requester.id }
       : { environmentId, threadId: thread.id };
+    // The child inputs above keep an old question, because rows only need to know that there is one.
+    const asking = requester
+      ? registry.get(environmentThreadShells.threadShellAtom(target))
+      : thread;
+    const lines =
+      news?.facts.map((fact) => inboxFactText(fact, m)) ??
+      (status === "input" ? (asking?.pendingQuestions ?? []) : []);
     if (hasNotificationSound(mode)) {
       void playNotificationSound(needsUser ? "input" : "completion", () =>
         hasNotificationSound(getClientSettings().notificationMode),
@@ -344,7 +348,9 @@ export function startThreadNotifications(
           : `${thread.latestRun?.runId ?? ""}:${status}`;
       const failure =
         failedStop && needsAttention && !remoteWorking && !monitorHoldsWakeCompletion(rawThread);
-      const news = needsAttention ? null : threadNews({ ...thread, remoteWorking }, status, now);
+      // As in the sidebar, its own background work outranks work it delegated elsewhere.
+      const delegated = { ...thread, remoteWorking: remoteWorking && status === "ready" };
+      const news = needsAttention ? null : threadNews(delegated, status, now);
       const deadlines = (thread.inboxStatus?.waitingFor ?? [])
         .map(({ until }) => Date.parse(until))
         .filter((until) => until > now);

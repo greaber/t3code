@@ -52,6 +52,7 @@ vi.mock(import("../state/threads"), async (original) => {
       ...actual.environmentThreadShells,
       pendingSubagentRequestsAtom: (() => requestsAtom) as never,
       childThreadInputsAtom: (() => childInputsAtom) as never,
+      threadShellAtom: (() => childShellAtom) as never,
       get remoteWorkAtom() {
         return remoteWorkAtom as never;
       },
@@ -86,6 +87,7 @@ const shellAtom = Atom.family((_id: string) => Atom.make<unknown>(null));
 const environmentIdsAtom = Atom.make<ReadonlyArray<string>>([]);
 const requestsAtom = Atom.make<ReadonlyMap<string, string>>(new Map());
 const childInputsAtom = Atom.make<ReadonlyArray<unknown>>([]);
+const childShellAtom = Atom.make<unknown>(null);
 const remoteWorkAtom = Atom.make<ReadonlySet<string>>(new Set<string>());
 const noDelegatedAtom = Atom.make<ReadonlySet<string>>(new Set<string>());
 state.shells = { set: (id, value) => registry.set(shellAtom(id), value) };
@@ -437,8 +439,9 @@ it("adds the question a side chat asks through its parent", async () => {
   app.start();
   const child = { environmentId: "one", id: "side", title: "Side chat", hasPendingUserInput: true };
   registry.set(childInputsAtom, [
-    { ...child, lineage: { sideChat: true }, pendingQuestions: ["Which region?"] },
+    { ...child, lineage: { sideChat: true }, pendingQuestions: ["An answered one?"] },
   ]);
+  registry.set(childShellAtom, { ...child, pendingQuestions: ["Which region?"] });
   registry.set(requestsAtom, new Map([["thread", "user_input"]]));
   expect(sent()[0]).toEqual(["Input needed", "Side chat (in Test thread)\nWhich region?"]);
 });
@@ -512,6 +515,9 @@ it.each([
   using _timers = fakeTimers();
   vi.setSystemTime("2026-09-13T07:00:01.000Z");
   app.start();
+  // A linked machine also works for the second one, whose card shows its own background work.
+  if ("pendingBackgroundTasks" in fields)
+    registry.set(remoteWorkAtom, new Set(["one\u0000thread"]));
   state.shells.set("one", reported(1, { waitingFor: [{ ...wait, until }] }, fields));
   vi.advanceTimersByTime(60 * 60_000 + RELEASED_COMPLETION_GRACE_MS);
   expect(sent()).toEqual([["Overdue", "Test thread\nOverdue: the fix"]]);
