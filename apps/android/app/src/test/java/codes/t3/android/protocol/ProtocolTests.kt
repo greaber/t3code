@@ -555,14 +555,15 @@ class ProtocolTests {
         assertEquals(listOf(false, false, true), listOf(live, dismissible, message).map(T3ProtocolParser::isMessageQuestion))
         assertEquals(listOf(false, true, false),
             listOf(live, dismissible, message).map(T3ProtocolParser::isDismissibleBlockingQuestion))
-        // A later turn item carries no capability, so the stored permission stays.
-        val stored = json.parseToJsonElement(dismissible).jsonObject
-        assertEquals(dismissible, T3ProtocolParser.questionPayload(turn, stored))
-        // A restarted server can no longer close it.
-        val lost = json.parseToJsonElement(
-            """{"id":"req:abc","kind":"user_input","status":"pending","responseCapability":{"type":"not_resumable","reason":"gone"}}""",
-        ).jsonObject
-        assertEquals(false, T3ProtocolParser.canDismissQuestion(T3ProtocolParser.questionPayload(lost, stored)))
+        // A question is parsed once from the server and again when it merges into the stored row.
+        fun merge(latest: String, previous: String) = T3ProtocolParser.questionPayload(
+            json.parseToJsonElement(latest).jsonObject, json.parseToJsonElement(previous).jsonObject,
+        )
+        val turnOnly = T3ProtocolParser.parseRuntimeRequest(turn)!!.payloadJson
+        val lost = payload("""{"type":"not_resumable","reason":"gone"}""")
+        assertEquals(true, T3ProtocolParser.canDismissQuestion(merge(turnOnly, dismissible)))
+        assertEquals(true, T3ProtocolParser.canDismissQuestion(merge(dismissible, turnOnly)))
+        assertEquals(false, T3ProtocolParser.canDismissQuestion(merge(lost, dismissible)))
     }
 
     @Test

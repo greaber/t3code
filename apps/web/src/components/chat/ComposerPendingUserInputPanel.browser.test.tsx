@@ -214,6 +214,7 @@ it("pages through unanswered questions and offers a way out of them", async () =
   await userEvent.click(next);
   await screen.rerender(view(2));
   await expect.element(next).toBeDisabled();
+  await userEvent.click(next, { force: true });
   previous.element().focus();
   await userEvent.keyboard("{Enter}");
   expect(onShowQuestion.mock.calls).toEqual([[1], [1]]);

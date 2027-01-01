@@ -627,6 +627,8 @@ export function usePendingThreadRequests(input: {
         const movedFiles = moveQuestionAttachmentsToThreadDraft(
           scopeThreadRef(environmentId, activeThreadId),
           [questionAttachmentDraftId(environmentId, activeThreadId, requestId, question.id)],
+          // A draft file of the same name and size can still be another file.
+          { allowDuplicates: true },
         );
         // Returning only the text would separate it from its files.
         if (movedFiles) movedFrom = null;

@@ -408,23 +408,21 @@ it("moves an answer's files into the message with its text", async () => {
       projection={questionProjection(threadRef.threadId)}
     />,
   );
+  const spec = (id: string, text: string) => ({
+    type: "file" as const,
+    id,
+    name: "spec.txt",
+    mimeType: "text/plain",
+    sizeBytes: 4,
+    file: new File([text], "spec.txt", { type: "text/plain" }),
+  });
+  await act(() => store.addFiles(draftTarget, [spec("old", "was ")]));
   await act(() => requests.onChangeActivePendingUserInputCustomAnswer("question-0", "See this"));
-  await act(() =>
-    store.addFiles(questionTarget, [
-      {
-        type: "file",
-        id: "spec",
-        name: "spec.txt",
-        mimeType: "text/plain",
-        sizeBytes: 4,
-        file: new File(["spec"], "spec.txt", { type: "text/plain" }),
-      },
-    ]),
-  );
+  await act(() => store.addFiles(questionTarget, [spec("spec", "spec")]));
   await act(() => requests.onMessageAgentChange(true));
   const moved = store.getComposerDraft(draftTarget);
   expect(moved?.prompt).toContain("See this");
-  expect(moved?.files.map(({ id }) => id)).toEqual(["spec"]);
+  expect(moved?.files.map(({ id }) => id)).toEqual(["old", "spec"]);
   expect(store.getComposerDraft(questionTarget)?.files ?? []).toEqual([]);
 
   // Text alone must not go back while its file stays behind.

@@ -267,7 +267,8 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
         </ComposerBanner.Content>
         <ComposerBanner.Actions className="pointer-events-none relative gap-0 *:[button]:pointer-events-auto">
           {questionCount > 1 ? (
-            <>
+            // Takes clicks itself, or one on a disabled arrow reaches the toggle behind it.
+            <span className="pointer-events-auto flex items-center">
               <Button
                 size="icon-xs"
                 variant="ghost"
@@ -291,7 +292,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
               >
                 <ChevronRightIcon className="size-3.5" />
               </Button>
-            </>
+            </span>
           ) : null}
           <ComposerBanner.ToggleIcon expanded={!isCollapsed} />
           {prompt.dismissible ? (

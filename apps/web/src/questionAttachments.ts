@@ -214,9 +214,17 @@ function returnUnsentAnswersToThreadDraft(
 export function moveQuestionAttachmentsToThreadDraft(
   target: ScopedThreadRef,
   questionKeys: ReadonlyArray<string>,
+  options?: { readonly allowDuplicates?: boolean },
 ): boolean {
-  const preparing = questionKeys.some((key) => countPreparingComposerImages(key) > 0);
-  for (const key of questionKeys) movePreparingComposerImagesToThread(key, target);
+  let preparing = false;
+  for (const key of questionKeys) {
+    const count = countPreparingComposerImages(key);
+    if (count === 0) continue;
+    preparing = true;
+    movePreparingComposerImagesToThread(key, target);
+    // Once moved, an image no longer reports back here, and the question may stay open.
+    changeQuestionAttachmentPreparation(DraftId.make(key), -count);
+  }
   const store = useComposerDraftStore.getState();
   const questionDrafts = questionKeys.flatMap((key) => {
     const draft = store.draftsByThreadKey[key];
@@ -225,8 +233,8 @@ export function moveQuestionAttachmentsToThreadDraft(
   const images = questionDrafts.flatMap(([, draft]) => draft.images);
   const files = questionDrafts.flatMap(([, draft]) => draft.files);
   if (images.length === 0 && files.length === 0) return preparing;
-  store.addImages(target, images);
-  store.addFiles(target, files);
+  store.addImages(target, images, options);
+  store.addFiles(target, files, options);
   const moved = useComposerDraftStore.getState().getComposerDraft(target);
   const movedIds = new Set([...(moved?.images ?? []), ...(moved?.files ?? [])].map(({ id }) => id));
   // Only a mounted composer re-serializes images, so carry their saved copies for a reload.

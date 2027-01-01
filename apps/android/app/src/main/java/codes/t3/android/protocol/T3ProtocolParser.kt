@@ -1377,22 +1377,17 @@ object T3ProtocolParser {
             previous?.get("questions") is JsonArray -> previous
             else -> latest
         }
-        val latestCapability = latest["responseCapability"] as? JsonObject
-        val capability = latestCapability ?: previous?.get("responseCapability") as? JsonObject
+        // Kept whole: a stored payload is parsed again when a newer one merges into it, and only the
+        // server's own last word, not the absence of one, may take a permission back.
+        val capability = (latest["responseCapability"] ?: previous?.get("responseCapability")) as? JsonObject
         val message = JsonPrimitive("message")
-        val dismissible = JsonPrimitive(true)
         val granted = buildMap {
             if (capability?.get("type") == message || previous?.get("responseMode") == message) {
                 put("responseMode", message)
             }
-            // A restarted server can take this back. Only a turn item, which never says, keeps the stored value.
-            if (capability?.get("dismissible") == dismissible ||
-                (latestCapability == null && previous?.get("dismissible") == dismissible)
-            ) {
-                put("dismissible", dismissible)
-            }
+            capability?.let { put("responseCapability", it) }
         }
-        return JsonObject(item - "dismissible" + granted).toString()
+        return JsonObject(item + granted).toString()
     }
 
     /** The agent went on after asking and gets the answer as a message. */
@@ -1401,7 +1396,8 @@ object T3ProtocolParser {
 
     /** The agent waits for an answer, but the question can also close without one. */
     internal fun isDismissibleBlockingQuestion(payloadJson: String): Boolean =
-        !isMessageQuestion(payloadJson) && questionField(payloadJson, "dismissible") == JsonPrimitive(true)
+        !isMessageQuestion(payloadJson) &&
+            (questionField(payloadJson, "responseCapability") as? JsonObject)?.get("dismissible") == JsonPrimitive(true)
 
     internal fun canDismissQuestion(payloadJson: String): Boolean =
         isMessageQuestion(payloadJson) || isDismissibleBlockingQuestion(payloadJson)
