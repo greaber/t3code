@@ -41,7 +41,7 @@ On web, desktop and native Android, a card says what its thread wants from you a
 
 - **For you**: a question, or something only you can do. Sending any message in the thread clears it. If you answered only part of it, the agent asks for the rest again.
 - **Waiting for** what has to happen before the agent carries on by itself. If that takes longer than the agent expected, the card says **Overdue** and the thread returns to **Inbox**. An answer you haven't read stays in **Inbox** too.
-- **Follow-up**: an optional next step the agent recommends.
+- **Follow-up**: an optional next step the agent recommends. The agent takes it off once you accept it, turn it down or say you're not sure. Messages about something else leave it there.
 - **Ready to settle**: everything you asked for is done, and the agent has nothing to add.
 
 Agents record these themselves, so a card can be wrong or say nothing. Threads from before this feature fill in on their next turn. T3 Code adds the subagents, pull requests and background tasks it can see.

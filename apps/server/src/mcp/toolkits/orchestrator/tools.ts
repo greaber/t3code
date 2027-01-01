@@ -174,7 +174,7 @@ const BackgroundWaitTool = Tool.make("t3_background_wait", {
 
 const InboxStatusTool = Tool.make("t3_inbox_status", {
   description:
-    "Set what this thread's inbox row says. Your reply doesn't set it. Each call replaces the last, so pass every list in full. All three empty: all work is done, and the row says Ready to settle until the user writes again.",
+    "Set what this thread's inbox row says. Each call replaces the last, so pass every list in full. All three empty: once your turn ends, the row says all work is done (Ready to settle) until the user writes again.",
   parameters: ThreadInboxStatus.ThreadInboxStatusInput,
   success: Schema.Struct({}),
   failure: OrchestratorMcpFailure,
