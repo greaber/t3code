@@ -1129,7 +1129,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     readonly contextDrag: boolean;
   } | null>(null);
   const dragSensorRef = useRef<SidebarPointerSensor | null>(null);
-  const contextDragKeyRef = useRef<string | null>(null);
+  const contextDragRef = useRef<{ key: string; contextOnly: boolean } | null>(null);
   const dragScrollRef = useRef<{ readonly viewport: Element; readonly top: number } | null>(null);
   const [actionSweep, setActionSweep] = useState<{
     action: SidebarSweepAction;
@@ -1845,7 +1845,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const dragTargetSection = isContextDrag ? null : (dragState?.targetSection ?? null);
   const finishThreadDrag = (started: boolean) => {
     dragSensorRef.current = null;
-    contextDragKeyRef.current = null;
+    contextDragRef.current = null;
     dragScrollRef.current = null;
     endThreadContextDrag();
     if (started) {
@@ -1860,8 +1860,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     dragSensorRef.current?.cancel();
   };
   const contextDragThreads = (): ReadonlyArray<ScopedThreadRef> => {
-    const key = contextDragKeyRef.current;
-    if (key === null) return [];
+    const key = contextDragRef.current?.key;
+    if (key === undefined) return [];
     const selected = useThreadSelectionStore.getState().selectedThreadKeys;
     const keys = selected.has(key) ? [...selected] : [key];
     return keys.flatMap((candidate) => {
@@ -1880,8 +1880,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     if (scroll && scroll.viewport.scrollTop !== scroll.top) scroll.viewport.scrollTop = scroll.top;
   };
   const moveThreadContextDrag = (point: { x: number; y: number }) => {
-    // Search results cannot reorder, so their context preview starts inside the list.
-    const contextDrag = searchResultsListRef.current !== null || pointerOutsideThreadList(point);
+    // Search results and Needs you have no manual order. Show their preview inside the list too.
+    const contextDrag = contextDragRef.current?.contextOnly || pointerOutsideThreadList(point);
     setDragState((current) =>
       current === null || current.contextDrag === contextDrag
         ? current
@@ -1893,13 +1893,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     }
     restoreDragScroll();
     const threads = contextDragThreads();
-    const threadRef = parseScopedThreadKey(contextDragKeyRef.current ?? "");
+    const threadRef = parseScopedThreadKey(contextDragRef.current?.key ?? "");
     const title = (threadRef && readThreadShell(threadRef)?.title.trim()) || gt("Thread");
     moveThreadContextDragGhost(point, { title, count: threads.length });
     return true;
   };
   const dropThreadContextDrag = (point: { x: number; y: number }) => {
-    if (!pointerOutsideThreadList(point)) return false;
+    if (!pointerOutsideThreadList(point)) return contextDragRef.current?.contextOnly ?? false;
     restoreDragScroll();
     dropThreadContext(point, contextDragThreads());
     return true;
@@ -2022,8 +2022,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
 
   const handleThreadDragStart = (event: DragStartEvent) => {
     const activeKey = String(event.active.id);
-    contextDragKeyRef.current = activeKey;
     const activeSection = sectionByThreadKey.get(activeKey);
+    contextDragRef.current = { key: activeKey, contextOnly: activeSection === undefined };
     if (activeSection === undefined) return;
     listMotionRef.current?.suspend();
     const list = threadListRef.current;
@@ -3474,7 +3474,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 sensors={dndSensors}
                 autoScroll={false}
                 onDragStart={(event) => {
-                  contextDragKeyRef.current = String(event.active.id);
+                  contextDragRef.current = { key: String(event.active.id), contextOnly: true };
                 }}
               >
                 <ul
@@ -3650,7 +3650,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       section: SidebarSection,
                       // The tree row of the project folder this row sits in.
                       folderRow?: string,
-                      // Set in Needs you: its rows have no place to be dragged from or to.
+                      // Needs you sits outside the sortable sections but still supplies chat context.
                       need?: string,
                     ) => {
                       const threadKey = scopedThreadKey(
@@ -3669,12 +3669,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         <SortableThreadRow
                           key={threadKey}
                           sortableId={threadKey}
-                          contextDrag={isContextDrag}
+                          contextDrag={isContextDrag || need !== undefined}
                           sortableDisabled={
                             renamingThreadKey === threadKey ||
                             !draggableThreadKeys.has(threadKey) ||
-                            optimisticDrop !== null ||
-                            need !== undefined
+                            optimisticDrop !== null
                           }
                           thread={thread}
                           need={need}
