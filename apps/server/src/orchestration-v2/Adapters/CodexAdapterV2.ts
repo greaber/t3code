@@ -9,6 +9,7 @@ import {
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
 import { clearProviderRetryWatch, waitForProviderInactivity } from "../providerInactivity.ts";
+import { unansweredQuestionNotice } from "../unansweredQuestion.ts";
 import { repeatsAttachmentPrompt } from "./promptSuggestion.ts";
 import {
   mcpToolPresentation,
@@ -2144,6 +2145,7 @@ type PendingCodexRuntimeRequest =
     }
   | {
       readonly type: "user_input";
+      readonly questionIds: ReadonlyArray<string>;
       readonly answers: Deferred.Deferred<ProviderUserInputAnswers, never>;
     };
 
@@ -6520,7 +6522,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             responseCapability:
               input.responseMode === "message"
                 ? { type: "message" }
-                : { type: "live", providerSessionId },
+                : { type: "live", providerSessionId, dismissible: true },
             createdAt,
             resolvedAt: null,
           };
@@ -8400,6 +8402,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const updated = new Map(current);
               updated.set(String(artifacts.request.id), {
                 type: "user_input",
+                questionIds: [...artifacts.nativeQuestionIds.keys()],
                 answers,
               });
               return updated;
@@ -12028,7 +12031,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 });
               }
               if (pending.type === "user_input") {
-                if (requestInput.answers === undefined) {
+                const { decision } = requestInput;
+                const answers =
+                  requestInput.answers ??
+                  // Codex only takes answers, so each question gets the reason it has none.
+                  (decision === undefined
+                    ? undefined
+                    : Object.fromEntries(
+                        pending.questionIds.map((id) => [id, unansweredQuestionNotice(decision)]),
+                      ));
+                if (answers === undefined) {
                   return yield* new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
                     driver: CODEX_PROVIDER,
                     requestId: requestInput.requestId,
@@ -12037,7 +12049,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     ),
                   });
                 }
-                yield* Deferred.succeed(pending.answers, requestInput.answers);
+                yield* Deferred.succeed(pending.answers, answers);
                 return;
               }
               if (requestInput.decision === undefined) {

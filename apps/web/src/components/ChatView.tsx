@@ -1548,7 +1548,8 @@ export default function ChatView(props: ChatViewProps) {
     onChangeActivePendingUserInputCustomAnswer,
     onAdvanceActivePendingUserInput,
     onAdvanceActivePendingUserInputStable,
-    onPreviousActivePendingUserInputQuestion: onPreviousActivePendingUserInputQuestionStable,
+    onShowPendingUserInputQuestion: onShowPendingUserInputQuestionStable,
+    onMessageAgentChange: onMessageAgentChangeStable,
   } = usePendingThreadRequests({
     environmentId,
     activeThreadId,
@@ -4233,9 +4234,10 @@ export default function ChatView(props: ChatViewProps) {
                                   onAdvanceActivePendingUserInputStable
                                 }
                                 onDismissActivePendingUserInput={onDismissUserInputStable}
-                                onPreviousActivePendingUserInputQuestion={
-                                  onPreviousActivePendingUserInputQuestionStable
+                                onShowPendingUserInputQuestion={
+                                  onShowPendingUserInputQuestionStable
                                 }
+                                onMessageAgentChange={onMessageAgentChangeStable}
                                 onChangeActivePendingUserInputCustomAnswer={
                                   onChangeActivePendingUserInputCustomAnswer
                                 }

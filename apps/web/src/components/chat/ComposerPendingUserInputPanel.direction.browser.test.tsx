@@ -35,6 +35,9 @@ const renderPanel = (questions: Question[], questionIndex = 0) =>
       respondingRequestIds={[]}
       answers={{}}
       questionIndex={questionIndex}
+      messagingAgent={false}
+      onMessageAgentChange={() => {}}
+      onShowQuestion={() => {}}
       onToggleOption={() => {}}
       onAdvance={() => {}}
       onDismiss={() => {}}

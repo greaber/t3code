@@ -1548,6 +1548,8 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
       type: Schema.Literal("live"),
       providerSessionId: ProviderSessionId,
       supportsFeedback: Schema.optional(Schema.Boolean),
+      /** The provider can close this question unanswered without ending its turn. */
+      dismissible: Schema.optional(Schema.Boolean),
     }),
     Schema.Struct({ type: Schema.Literal("message") }),
     Schema.Struct({ type: Schema.Literal("not_resumable"), reason: Schema.String }),
@@ -3922,6 +3924,8 @@ export const OrchestrationV2Command = Schema.Union([
     usageLimitRecoveryRequestId: Schema.optional(CommandId),
     deliveryIntent: Schema.optional(Schema.Literals(["auto", "steer", "restart"])),
     explicitQueue: Schema.optional(Schema.Literal(true)),
+    /** The user sent this instead of answering that question, which closes if it is still open. */
+    insteadOfAnswering: Schema.optional(RuntimeRequestId),
     delegatedCompletion: Schema.optional(
       Schema.Struct({
         parentRunId: RunId,

@@ -537,6 +537,30 @@ class ProtocolTests {
     }
 
     @Test
+    fun blockingQuestionCanCloseOnlyWhenItsProviderAllowsIt() {
+        val turn = json.parseToJsonElement(
+            """{"id":"turn:question","type":"user_input_request","requestId":"req:abc","status":"waiting",
+                "questions":[{"id":"q1","question":"Which benchmark?","options":[{"label":"Cold start"}]}]}""",
+        ).jsonObject
+        fun payload(capability: String) = T3ProtocolParser.parseRuntimeRequest(
+            json.parseToJsonElement(
+                """{"id":"req:abc","kind":"user_input","status":"pending","responseCapability":$capability}""",
+            ).jsonObject, turn,
+        )!!.payloadJson
+        val live = payload("""{"type":"live","providerSessionId":"s"}""")
+        val dismissible = payload("""{"type":"live","providerSessionId":"s","dismissible":true}""")
+        val message = payload("""{"type":"message"}""")
+        assertEquals(listOf(false, true, true), listOf(live, dismissible, message).map(T3ProtocolParser::canDismissQuestion))
+        // Answers are sent differently, and only a blocking question holds up what the user types.
+        assertEquals(listOf(false, false, true), listOf(live, dismissible, message).map(T3ProtocolParser::isMessageQuestion))
+        assertEquals(listOf(false, true, false),
+            listOf(live, dismissible, message).map(T3ProtocolParser::isDismissibleBlockingQuestion))
+        // A later turn item carries no capability, so the stored permission stays.
+        assertEquals(dismissible,
+            T3ProtocolParser.questionPayload(turn, json.parseToJsonElement(dismissible).jsonObject))
+    }
+
+    @Test
     fun protocolParser_decodesProjectionAndUserQuestions() {
         val projectionJson = json.parseToJsonElement(
             """

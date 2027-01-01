@@ -579,6 +579,7 @@ export function useComposerSend(input: ComposerSendInput) {
       (freshSessionAvailable || !isClearComposerCommand(promptAtSend)) &&
       parseCodexFeedbackCommand(promptAtSend) === null &&
       sendCtx.shownPendingApprovalIds.length === 0 &&
+      sendCtx.insteadOfAnswering === null &&
       !answeringQuestion;
     const outboxDecision = outboxSendDecision({
       environmentUnavailable: activeEnvironmentUnavailable || waitingForConnection,
@@ -826,6 +827,7 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
     const multipleModelSelections = sendCtx.multipleModelSelections;
+    const { insteadOfAnswering } = sendCtx;
     const approvalFeedbackTarget = pendingApprovalsRef.current.find(
       (approval) =>
         approval.supportsFeedback && approval.requestId === sendCtx.shownPendingApprovalIds[0],
@@ -1803,6 +1805,7 @@ export function useComposerSend(input: ComposerSendInput) {
           interactionMode: DEFAULT_INTERACTION_MODE,
           dispatchMode: turnDispatchMode,
           ...(freshArm === undefined ? {} : { freshContext: true }),
+          ...(insteadOfAnswering === null ? {} : { insteadOfAnswering }),
           ...(bootstrap ? { bootstrap } : {}),
           createdAt: messageCreatedAt,
         },
@@ -2164,6 +2167,7 @@ export function useComposerSend(input: ComposerSendInput) {
       sendContext: {
         ...sendContext,
         answeringPendingUserInput: false,
+        insteadOfAnswering: null,
         shownPendingApprovalIds: [],
         prompt: text,
         images: [],

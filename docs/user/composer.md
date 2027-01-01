@@ -59,6 +59,21 @@ Shortcuts while a turn is running:
 
 Slash commands (such as `/compact` or `/context`) wait for the current turn to finish rather than steering into it. [Goal](#goals) commands are the exception.
 
+## When the agent asks questions
+
+Agents can ask several questions at once. On web and desktop, use the arrows next to the question count to read them all before you answer any. Your answers are sent together once every question has one.
+
+Above the message box, choose what your text is for:
+
+- **Answer question**: Your text answers the question on screen.
+- **Message the agent**: Your text goes to the agent in place of answers. Use this to question an assumption, ask something back or answer the whole set in your own words. Sending closes the questions, and the agent can ask again.
+
+To close the questions without writing anything, choose **Dismiss**. The agent is told that you chose nothing, and text you typed as an answer goes back to the message box.
+
+The mobile apps show all the questions at once. Dismiss them to write to the agent instead. In the native Android app you can also write straight away: steering the agent closes the questions it is waiting on.
+
+These choices appear for Claude and Codex, and for agents that ask through a form, such as Antigravity. With other agents, stop the turn to close a question.
+
 ## Send while disconnected
 
 On web and desktop, press Send in an existing thread even while the environment is connecting. Your message waits at the end of the thread, including replies, attachments and added context. This device keeps it through reloads and sends waiting messages in order when the app is open and connected. Environments you switched off cannot accept new messages.

@@ -31,6 +31,17 @@ export const usePendingUserInputAnswers = create<
   Record<string, Record<string, PendingUserInputDraftAnswer>>
 >(() => ({}));
 export const usePendingUserInputQuestionIndex = create<Record<string, number>>(() => ({}));
+/**
+ * Requests whose composer writes a message to the agent instead of an answer. `movedFrom` is the
+ * question whose typed answer became that message, so switching back can return it.
+ */
+export const usePendingUserInputMessageMode = create<
+  Record<string, { readonly movedFrom: string | null }>
+>(() => ({}));
+
+export function leavePendingUserInputMessageMode(requestKey: string): void {
+  usePendingUserInputMessageMode.setState(({ [requestKey]: _, ...others }) => others, true);
+}
 
 export function questionAttachmentDraftPrefix(
   environmentId: EnvironmentId,
@@ -226,6 +237,11 @@ onThreadRequestsResolved(({ environmentId, threadId, pendingRequestIds, unanswer
     true,
   );
   usePendingUserInputQuestionIndex.setState(
+    (existing) =>
+      pruneResolvedUserInputDrafts(existing, environmentId, threadId, pendingRequestIds),
+    true,
+  );
+  usePendingUserInputMessageMode.setState(
     (existing) =>
       pruneResolvedUserInputDrafts(existing, environmentId, threadId, pendingRequestIds),
     true,

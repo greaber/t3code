@@ -1,15 +1,18 @@
 import { type RuntimeRequestId, type ScopedThreadRef } from "@t3tools/contracts";
 import { markdownProseDirection, textDirection } from "~/textDirection";
 import { useGT } from "gt-react";
+import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
 import { memo, use, useEffect, useEffectEvent, useRef, useState } from "react";
 import { BackgroundThreadContext } from "./backgroundThread";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { type PendingUserInput } from "../../session-logic";
 import type { PendingUserInputDraftAnswer } from "@t3tools/client-runtime/state/pending-user-input";
 import { derivePendingUserInputProgress } from "../../pendingUserInput";
+import { Button } from "../ui/button";
 import { CheckboxMark } from "../ui/checkbox";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { Kbd } from "../ui/kbd";
+import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { cn } from "~/lib/utils";
 import { isEditableFocused } from "~/lib/editableFocus";
 import { isInSideChatPane } from "~/lib/sideChatPane";
@@ -24,6 +27,10 @@ interface PendingUserInputPanelProps {
   respondingRequestIds: RuntimeRequestId[];
   answers: Record<string, PendingUserInputDraftAnswer>;
   questionIndex: number;
+  /** The composer writes a message to the agent, not an answer. */
+  messagingAgent: boolean;
+  onMessageAgentChange: (messaging: boolean) => void;
+  onShowQuestion: (questionIndex: number) => void;
   onToggleOption: (questionId: string, optionValue: string) => void;
   onAdvance: () => void;
   onDismiss: (requestId: RuntimeRequestId) => void;
@@ -37,6 +44,9 @@ export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserIn
   respondingRequestIds,
   answers,
   questionIndex,
+  messagingAgent,
+  onMessageAgentChange,
+  onShowQuestion,
   onToggleOption,
   onAdvance,
   onDismiss,
@@ -55,6 +65,9 @@ export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserIn
       isResponding={respondingRequestIds.includes(activePrompt.requestId)}
       answers={answers}
       questionIndex={questionIndex}
+      messagingAgent={messagingAgent}
+      onMessageAgentChange={onMessageAgentChange}
+      onShowQuestion={onShowQuestion}
       onToggleOption={onToggleOption}
       onAdvance={onAdvance}
       onDismiss={onDismiss}
@@ -70,6 +83,9 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   isResponding,
   answers,
   questionIndex,
+  messagingAgent,
+  onMessageAgentChange,
+  onShowQuestion,
   onToggleOption,
   onAdvance,
   onDismiss,
@@ -81,6 +97,10 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   isResponding: boolean;
   answers: Record<string, PendingUserInputDraftAnswer>;
   questionIndex: number;
+  /** The composer writes a message to the agent, not an answer. */
+  messagingAgent: boolean;
+  onMessageAgentChange: (messaging: boolean) => void;
+  onShowQuestion: (questionIndex: number) => void;
   onToggleOption: (questionId: string, optionValue: string) => void;
   onAdvance: () => void;
   onDismiss: (requestId: RuntimeRequestId) => void;
@@ -99,6 +119,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   // Keep question identity stable for its shortcut listener.
   const progress = derivePendingUserInputProgress(prompt.questions, answers, questionIndex);
   const activeQuestion = progress.activeQuestion;
+  const questionCount = prompt.questions.length;
   const customAnswerActive = progress.customAnswer.trim().length > 0;
   // Read before later hooks to preserve the question's compiler cache.
   const draftSelectedOptions = activeQuestion?.options.map(
@@ -193,6 +214,13 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
       .join(" "),
   );
   const questionTextAlign = promptDirection === "rtl" ? "text-right" : "text-left";
+  const toggleLabel = isCollapsed
+    ? gt("Show the question and its options")
+    : gt("Hide the question and its options");
+  const dismissLabel =
+    questionCount > 1
+      ? gt("Dismiss all questions without answering")
+      : gt("Dismiss question without answering");
 
   return (
     <Collapsible
@@ -202,17 +230,15 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
         setCollapsedQuestionId(open ? null : activeQuestion.id);
       }}
     >
-      <CollapsibleTrigger
-        render={<ComposerBanner.Row render={<button type="button" />} />}
-        title={
-          isCollapsed
-            ? gt("Show the question and its options")
-            : gt("Hide the question and its options")
-        }
-        data-pending-user-input-toggle={isCollapsed ? "collapsed" : "expanded"}
-        className="px-4 py-1.5"
-      >
-        <ComposerBanner.Content>
+      {/* The toggle covers the row from behind, so the buttons in the row aren't nested inside it. */}
+      <ComposerBanner.Row className="relative px-4 py-1.5">
+        <CollapsibleTrigger
+          aria-label={toggleLabel}
+          title={toggleLabel}
+          data-pending-user-input-toggle={isCollapsed ? "collapsed" : "expanded"}
+          className="absolute inset-0 cursor-pointer rounded-xl hover:bg-foreground/5 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+        />
+        <ComposerBanner.Content className="pointer-events-none relative">
           <span
             className={cn(
               "min-w-0 text-muted-foreground",
@@ -234,35 +260,46 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
             </>
           ) : null}
         </ComposerBanner.Content>
-        <ComposerBanner.Actions className="gap-0">
-          {prompt.questions.length > 1 ? (
-            <ComposerBanner.Count>
-              {questionIndex + 1}/{prompt.questions.length}
-            </ComposerBanner.Count>
+        <ComposerBanner.Actions className="pointer-events-none relative gap-0 *:[button]:pointer-events-auto">
+          {questionCount > 1 ? (
+            <>
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                aria-label={gt("Previous question")}
+                title={gt("Previous question")}
+                disabled={questionIndex === 0}
+                onClick={() => onShowQuestion(questionIndex - 1)}
+              >
+                <ChevronLeftIcon className="size-3.5" />
+              </Button>
+              <ComposerBanner.Count>
+                {questionIndex + 1}/{questionCount}
+              </ComposerBanner.Count>
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                aria-label={gt("Next question")}
+                title={gt("Next question")}
+                disabled={questionIndex >= questionCount - 1}
+                onClick={() => onShowQuestion(questionIndex + 1)}
+              >
+                <ChevronRightIcon className="size-3.5" />
+              </Button>
+            </>
           ) : null}
           <ComposerBanner.ToggleIcon expanded={!isCollapsed} />
           {prompt.dismissible ? (
             <ComposerBanner.Dismiss
-              render={<span role="button" tabIndex={0} />}
-              aria-label={gt("Dismiss question without answering")}
-              title={gt("Dismiss question without answering")}
-              disabled={isResponding}
+              aria-label={dismissLabel}
+              title={dismissLabel}
+              disabled={disabled || isResponding}
               data-pending-user-input-dismiss
-              onClick={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                onDismiss(prompt.requestId);
-              }}
-              onKeyDown={(event) => {
-                if (event.key !== "Enter" && event.key !== " ") return;
-                event.preventDefault();
-                event.stopPropagation();
-                onDismiss(prompt.requestId);
-              }}
+              onClick={() => onDismiss(prompt.requestId)}
             />
           ) : null}
         </ComposerBanner.Actions>
-      </CollapsibleTrigger>
+      </ComposerBanner.Row>
       <CollapsiblePanel>
         <ComposerBanner.Scroll>
           <ComposerBanner.Body className="ps-6 pe-4 pb-1 wrap-anywhere sm:ps-5.5">
@@ -349,6 +386,24 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
           </ComposerBanner.Body>
         </ComposerBanner.Scroll>
       </CollapsiblePanel>
+      {prompt.dismissible ? (
+        <ToggleGroup
+          aria-label={gt("What you write below")}
+          className="ms-5.5 me-4 mt-1 mb-1.5"
+          value={[messagingAgent ? "message" : "answer"]}
+          onValueChange={([mode]) => {
+            if (mode !== undefined) onMessageAgentChange(mode === "message");
+          }}
+          disabled={responseDisabled}
+        >
+          <Toggle value="answer">
+            {questionCount > 1
+              ? gt("Answer question {number}", { number: questionIndex + 1 })
+              : gt("Answer the question")}
+          </Toggle>
+          <Toggle value="message">{gt("Message the agent")}</Toggle>
+        </ToggleGroup>
+      ) : null}
     </Collapsible>
   );
 });

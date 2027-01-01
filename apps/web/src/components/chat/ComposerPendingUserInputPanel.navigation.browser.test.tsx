@@ -299,3 +299,66 @@ it("isolates drafts by environment, thread and request and discards only resolve
     );
   }
 });
+
+it("reads ahead past unanswered questions, then returns to the skipped ones before submitting", async () => {
+  using _timers = fakeTimers();
+  await using _screen = await render(
+    <PendingRequestsProbe
+      environmentId={EnvironmentId.make("read-ahead-environment")}
+      projection={questionProjection(threadRef.threadId)}
+    />,
+  );
+  const answer = (index: number) =>
+    act(() => requests.onSelectActivePendingUserInputOption(`question-${index}`, "Incremental"));
+  const advance = () => act(() => requests.onAdvanceActivePendingUserInput());
+
+  await act(() => requests.onShowPendingUserInputQuestion(2));
+  expect(requests.activePendingProgress).toMatchObject({ questionIndex: 2, nextQuestionIndex: 0 });
+  await answer(2);
+  await advance();
+  expect(requests.activePendingQuestionIndex).toBe(0);
+  await answer(0);
+  await advance();
+  expect(requests.activePendingQuestionIndex).toBe(1);
+  await answer(1);
+  await advance();
+  expect(requests.activePendingProgress).toMatchObject({
+    questionIndex: 2,
+    nextQuestionIndex: null,
+    isComplete: true,
+  });
+});
+
+it("carries typed text between an answer and a message to the agent", async () => {
+  using _timers = fakeTimers();
+  const environmentId = EnvironmentId.make("message-environment");
+  const draftTarget = { environmentId, threadId: threadRef.threadId };
+  const message = () =>
+    useComposerDraftStore.getState().getComposerDraft(draftTarget)?.prompt ?? "";
+  const answer = () => requests.activePendingDraftAnswers["question-0"]?.customAnswer ?? "";
+  const switchTo = (messaging: boolean) => act(() => requests.onMessageAgentChange(messaging));
+  await using _screen = await render(
+    <PendingRequestsProbe
+      environmentId={environmentId}
+      projection={questionProjection(threadRef.threadId)}
+    />,
+  );
+  await act(() => requests.onChangeActivePendingUserInputCustomAnswer("question-0", "why split?"));
+  await switchTo(true);
+  expect([requests.messagingAgent, answer(), message()]).toEqual([true, "", "why split?"]);
+  await switchTo(false);
+  expect([requests.messagingAgent, answer(), message()]).toEqual([false, "why split?", ""]);
+
+  // Once edited it is the user's message, so switching back must not turn it into an answer.
+  await switchTo(true);
+  await act(() =>
+    useComposerDraftStore.getState().setPrompt(draftTarget, "why split? Do one thing."),
+  );
+  await switchTo(false);
+  expect([answer(), message()]).toEqual(["", "why split? Do one thing."]);
+
+  await switchTo(true);
+  await act(() => requests.onSelectActivePendingUserInputOption("question-0", "Incremental"));
+  expect(requests.messagingAgent).toBe(false);
+  expect(message()).toBe("why split? Do one thing.");
+});

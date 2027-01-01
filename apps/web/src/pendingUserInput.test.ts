@@ -157,7 +157,7 @@ describe("pending user input question progress", () => {
       customAnswer: "",
       resolvedAnswer: "Orchestration-first",
       answeredQuestionCount: 1,
-      isLastQuestion: false,
+      nextQuestionIndex: 1,
       isComplete: false,
       canAdvance: true,
     });
