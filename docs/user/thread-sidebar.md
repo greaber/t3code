@@ -46,7 +46,7 @@ On web, desktop and native Android, a card says what its thread wants from you a
 
 Agents record these themselves, so a card can be wrong or say nothing. Threads from before this feature fill in on their next turn. T3 Code adds the subagents, pull requests and background tasks it can see.
 
-Notifications about a thread repeat these lines. A thread that only waits stays quiet until the wait is overdue, and a question reaches you even while the thread's subagents still work.
+Notifications about a thread repeat these lines, except for what it still waits for on web and desktop. A thread that only waits stays quiet until the wait is overdue, and a question reaches you even while the thread's subagents still work.
 
 **New** means something happened that you haven't read. A bold title means the same, or that the thread needs something from you. Each card also shows when something last happened in the thread and when you last opened it. On web and desktop, you can hide or move **Last opened** in **Settings → Appearance** with the other card items. The compact rows of **Boring sidebar (group by project)** don't show what a thread asks or waits for.
 

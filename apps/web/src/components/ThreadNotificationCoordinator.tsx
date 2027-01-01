@@ -41,7 +41,6 @@ import { inboxFactText } from "./sidebar/SidebarThreadFacts";
 import {
   createThreadNotificationGate,
   isSnoozedForNotification,
-  notificationFacts,
   threadNeedsNotificationAttention,
   threadNews,
   type ThreadNews,
@@ -150,8 +149,9 @@ export function startThreadNotifications(
     state: NotificationState,
     kind: ThreadNotificationKind,
   ) => {
-    const { status } = state;
-    const thread = { ...state.thread, remoteWorking: state.remoteWorking };
+    const { thread, status, news } = state;
+    // A run that ended with a question is still a completion to the system, but asks for the user.
+    const needsUser = kind === "input" || (news !== null && news.kind !== "completed");
     if (
       registry
         .get(environmentThreadShells.hiddenThreadKeysAtom)
@@ -160,10 +160,10 @@ export function startThreadNotifications(
       return;
     const { notificationMode: mode, inAppNotificationsEnabled } = getClientSettings();
     const active = activeThread();
-    const overdue = state.news?.kind === "overdue";
+    const overdue = news?.kind === "overdue";
     const title = overdue
       ? m(msg("Overdue", { $context: "a thread still waits for something that is late" }))
-      : kind === "completion"
+      : !needsUser
         ? m(msg("Thread completed"))
         : status === "approval"
           ? m(msg("Approval needed"))
@@ -195,14 +195,14 @@ export function startThreadNotifications(
     const body = requester
       ? m(msg("{child} (in {parent})", { child: requester.title, parent: thread.title }))
       : thread.title;
-    const lines = requester
-      ? []
-      : notificationFacts(thread, status, Date.now()).map((fact) => inboxFactText(fact, m));
+    const lines =
+      news?.facts.map((fact) => inboxFactText(fact, m)) ??
+      (status === "input" ? ((requester ?? thread).pendingQuestions ?? []) : []);
     const target = requester
       ? { environmentId: requester.environmentId, threadId: requester.id }
       : { environmentId, threadId: thread.id };
     if (hasNotificationSound(mode)) {
-      void playNotificationSound(kind, () =>
+      void playNotificationSound(needsUser ? "input" : "completion", () =>
         hasNotificationSound(getClientSettings().notificationMode),
       );
     }
@@ -215,7 +215,7 @@ export function startThreadNotifications(
       const toastKey = threadKey({ environmentId, threadId: thread.id });
       const toastId: ToastId = toastManager.add({
         onRemove: (): void => forgetToast(toastKey, toastId),
-        type: kind === "completion" ? "success" : status === "failed" ? "error" : "warning",
+        type: !needsUser ? "success" : status === "failed" ? "error" : "warning",
         title,
         description:
           lines.length === 0 ? (
@@ -224,7 +224,9 @@ export function startThreadNotifications(
             <>
               {body}
               {lines.map((line) => (
-                <div key={line}>{line}</div>
+                <span key={line} className="mt-1 block">
+                  {line}
+                </span>
               ))}
             </>
           ),
@@ -232,7 +234,7 @@ export function startThreadNotifications(
           hideCopyButton: true,
           leadingIcon: overdue ? (
             <AlarmClockIcon aria-hidden className="size-4 text-warning-foreground" />
-          ) : kind === "completion" ? (
+          ) : !needsUser ? (
             <CircleCheckIcon aria-hidden className="size-4 text-success-foreground" />
           ) : status === "approval" ? (
             <ShieldQuestionIcon aria-hidden className="size-4 text-warning-foreground" />
@@ -367,7 +369,10 @@ export function startThreadNotifications(
     for (const threadId of entry.told.keys()) if (!next.has(threadId)) entry.told.delete(threadId);
     entry.stopDeadline();
     const nextDeadline = Math.min(...[...next.values()].map((s) => s.nextDeadline ?? Infinity));
-    entry.stopDeadline = deadlineStore(nextDeadline).subscribe(entry.reobserve);
+    const deadline = deadlineStore(nextDeadline);
+    entry.stopDeadline = deadline.subscribe(entry.reobserve);
+    // It passed while the threads were read, so it notifies nobody who subscribes now.
+    if (deadline.getSnapshot()) queueMicrotask(entry.reobserve);
     for (const [prior, state] of changed) {
       // Auto-settlement on merge uses the last activity time. It does not mean the result was read.
       const acknowledged =
@@ -403,8 +408,7 @@ export function startThreadNotifications(
           // Each subagent that returns ends another run, which repeats the same question.
           if (news.background && told === news.key) return;
         }
-        const needsUser = status === "failed" || status === "limited" || news?.kind === "asks";
-        present(environmentId, state, needsUser || news?.kind === "overdue" ? "input" : kind);
+        present(environmentId, state, status === "failed" || status === "limited" ? "input" : kind);
       }),
     };
     let threads: ReadonlyArray<OrchestrationV2ThreadShell> | null = null;

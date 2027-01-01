@@ -34,7 +34,9 @@ export function threadNeedsNotificationAttention(
 export interface ThreadNews {
   /** When the run ended or the last reported wait ran out, in epoch ms. */
   readonly at: number;
-  readonly kind: "asks" | "overdue" | "completed";
+  readonly kind: "overdue" | "asks" | "completed";
+  /** The lines of the thread's card that a notification repeats: not what it still waits for. */
+  readonly facts: ReadonlyArray<ThreadInboxFact>;
   /** Changes when the user is asked something or a wait runs out, even in the same words as before. */
   readonly key: string;
   /** Background work goes on, so more runs can end with the same news. */
@@ -58,48 +60,34 @@ export function threadNews(
   ) {
     return null;
   }
-  const facts = notificationFacts(thread, status, nowMs);
+  const facts = threadInboxFacts(thread, nowMs).filter(({ kind }) => !kind.startsWith("waiting"));
   const asks = facts.some(({ kind }) => kind === "ask");
-  const overdueAt = facts.some(({ kind }) => kind === "overdue")
-    ? Math.max(
-        ...(thread.inboxStatus?.waitingFor ?? [])
-          .map(({ until }) => Date.parse(until))
-          .filter((until) => until <= nowMs),
-      )
-    : null;
+  const ranOut = (thread.inboxStatus?.waitingFor ?? [])
+    .map(({ what, until }) => ({ what, at: Date.parse(until) }))
+    // The card hides waits while a linked machine works for the thread.
+    .filter(
+      ({ what, at }) => at <= nowMs && facts.some((f) => f.kind === "overdue" && f.text === what),
+    )
+    .reduce<{ what: string; at: number } | null>(
+      (last, next) => (last && last.at >= next.at ? last : next),
+      null,
+    );
   const background =
     status !== "ready" ||
     thread.remoteWorking === true ||
     monitorHoldsWakeCompletion(thread.source);
   const waits = isThreadWorking(thread, nowMs) && thread.source.suggestion == null;
-  if (!asks && overdueAt === null && (background || waits)) return null;
+  if (!asks && ranOut === null && (background || waits)) return null;
+  const overdue = ranOut !== null && ranOut.at > endedAt ? ranOut : null;
+  const isNewest = (fact: ThreadInboxFact) =>
+    fact.kind === "overdue" && fact.text === overdue?.what;
   return {
-    at: Math.max(endedAt, overdueAt ?? 0),
-    kind: asks ? "asks" : overdueAt !== null && overdueAt > endedAt ? "overdue" : "completed",
-    key: JSON.stringify([facts, thread.inboxStatus?.askedAt, overdueAt]),
+    at: Math.max(endedAt, ranOut?.at ?? 0),
+    kind: overdue ? "overdue" : asks ? "asks" : "completed",
+    facts: [...facts.filter(isNewest), ...facts.filter((fact) => !isNewest(fact))],
+    key: JSON.stringify([facts, thread.inboxStatus?.askedAt, ranOut?.at]),
     background,
   };
-}
-
-/** The lines of the thread's card that its notification repeats: not what it still waits for. */
-export function notificationFacts(
-  thread: EnvironmentThreadShell,
-  status: SidebarThreadStatus,
-  nowMs: number,
-): ReadonlyArray<ThreadInboxFact> {
-  if (
-    status === "approval" ||
-    status === "request" ||
-    status === "failed" ||
-    status === "limited"
-  ) {
-    return [];
-  }
-  return threadInboxFacts(thread, nowMs).filter(({ kind }) =>
-    status === "input"
-      ? kind === "ask"
-      : kind === "ask" || kind === "overdue" || kind === "follow-up" || kind === "ready",
-  );
 }
 
 export interface ThreadNotificationObservation {

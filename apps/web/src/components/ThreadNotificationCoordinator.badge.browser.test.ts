@@ -432,6 +432,38 @@ it("adds the question a prompt asks", async () => {
   expect(sent()).toEqual([["Input needed", "Test thread\nWhich region?"]]);
 });
 
+it("adds the question a side chat asks through its parent", async () => {
+  await using app = setup();
+  app.start();
+  const child = { environmentId: "one", id: "side", title: "Side chat", hasPendingUserInput: true };
+  registry.set(childInputsAtom, [
+    { ...child, lineage: { sideChat: true }, pendingQuestions: ["Which region?"] },
+  ]);
+  registry.set(requestsAtom, new Map([["thread", "user_input"]]));
+  expect(sent()[0]).toEqual(["Input needed", "Side chat (in Test thread)\nWhich region?"]);
+});
+
+it("names the wait that just ran out first, on a notification Windows keeps", async () => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  vi.setSystemTime("2026-09-13T07:00:00.000Z");
+  app.start();
+  const review = { what: "a review", until: "2026-09-13T09:00:00.000Z" };
+  state.shells.set("one", reported(1, { asks: ["Which order?"], waitingFor: [wait, review] }));
+  vi.advanceTimersByTime(3 * 60 * 60_000);
+  expect(sent()).toEqual([
+    ["Input needed", "Test thread\nWhich order?"],
+    ["Overdue", "Test thread\nOverdue: the fix\nWhich order?"],
+    ["Overdue", "Test thread\nOverdue: a review\nWhich order?\nOverdue: the fix"],
+  ]);
+  expect(TestNotification.sent.map(({ options }) => options.requireInteraction)).toEqual([
+    true,
+    true,
+    true,
+  ]);
+});
+
 it("stays quiet while a thread only waits, until the wait takes too long", async () => {
   await using app = setup();
   using _timers = fakeTimers();
