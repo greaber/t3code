@@ -101,6 +101,22 @@ describe("effectiveSnoozed", () => {
     expect(effectiveSnoozed({ ...shell, pendingUserInputAt: "invalid" }, { now: NOW })).toBe(false);
   });
 
+  it("dates a wake by what the agent asked last", () => {
+    const asked = (askedAt: string): ThreadSnoozeShell => ({
+      ...makeShell({
+        snoozedUntil: FUTURE_WAKE,
+        pending: "user-input",
+        pendingUserInputAt: SNOOZED_AT,
+        sessionStatus: "ready",
+      }),
+      inboxStatus: { asks: ["Which order?"], waitingFor: [], followUps: [], askedAt },
+    });
+    expect(threadWokeAt(asked(SNOOZED_AT), { now: NOW })).toBeNull();
+    expect(threadWokeAt(asked("2026-04-10T10:00:00.000Z"), { now: NOW })).toBe(
+      "2026-04-10T10:00:00.000Z",
+    );
+  });
+
   it.each([false, true])(
     "snoozes existing source questions with blocking=%s and wakes for newer ones",
     (blocking) => {
@@ -256,6 +272,17 @@ describe("threadRaisedHandWhileSnoozed", () => {
         makeShell({ snoozedUntil: FUTURE_WAKE, sessionStatus: "error" }),
       ),
     ).toBe(true);
+  });
+
+  it.each([
+    ["made since", "2026-04-10T10:00:00.000Z", true],
+    ["the user snoozed", "2026-04-10T08:00:00.000Z", false],
+  ])("for an ask %s is %s", (_, askedAt, raised) => {
+    const shell = {
+      ...makeShell({ snoozedUntil: FUTURE_WAKE }),
+      inboxStatus: { asks: ["Which order?"], waitingFor: [], followUps: [], askedAt },
+    };
+    expect(threadRaisedHandWhileSnoozed(shell)).toBe(raised);
   });
 });
 

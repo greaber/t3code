@@ -100,7 +100,10 @@ internal suspend fun T3Database.mergeRequest(
 }
 
 internal fun ThreadEntity.withBadge(id: String?, kind: String?, pending: Boolean = id != null) =
-    copy(hasPendingRequest = pending, pendingRequestId = id, pendingRequestKind = kind)
+    copy(
+        hasPendingRequest = pending, pendingRequestId = id, pendingRequestKind = kind,
+        sidebar = if (id == pendingRequestId) sidebar else sidebar.copy(questions = null),
+    )
 
 // An empty shell row is only half of an absence check. Keep its old badge until the
 // bounded window agrees, or until a positive resolution identifies the exact request.

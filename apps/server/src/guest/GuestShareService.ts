@@ -217,12 +217,17 @@ const threadOf = (event: OrchestrationV2DomainEvent): OrchestrationV2AppThread |
   }
 };
 
+// A provider can add to a tool's name, or call the tool through a proxy that has the name in its input.
 const guestVisibleItem = (item: OrchestrationV2TurnItem) =>
-  item.type !== "system_notice" || item.suggestionHistory === undefined;
+  item.type === "dynamic_tool"
+    ? !JSON.stringify([item.toolName, item.input]).includes("t3_inbox_status")
+    : item.type !== "system_notice" || item.suggestionHistory === undefined;
 
-const withoutSuggestion = <T extends OrchestrationV2DomainEvent>(event: T): T =>
-  "suggestion" in event.payload && event.payload.suggestion
-    ? { ...event, payload: { ...event.payload, suggestion: null } }
+/** The owner's suggestion and inbox status are about the owner, so a guest gets neither. */
+const withoutOwnerNotes = <T extends OrchestrationV2DomainEvent>(event: T): T =>
+  ("suggestion" in event.payload && event.payload.suggestion) ||
+  ("inboxStatus" in event.payload && event.payload.inboxStatus)
+    ? { ...event, payload: { ...event.payload, suggestion: null, inboxStatus: null } }
     : event;
 
 /** A guest sees that a file changed, never the text of the change, whatever its status. */
@@ -591,7 +596,7 @@ const make = Effect.gen(function* () {
           const shown =
             item.event.type === "turn-item.updated"
               ? { ...item, event: { ...item.event, payload: withoutFileText(item.event.payload) } }
-              : { ...item, event: withoutSuggestion(item.event) };
+              : { ...item, event: withoutOwnerNotes(item.event) };
           const updated = threadOf(item.event);
           const view = updated === null ? null : viewOf(updated);
           return view === null
@@ -613,7 +618,7 @@ const make = Effect.gen(function* () {
       snapshotSequence: snapshot.snapshotSequence,
       projection: {
         ...snapshot.projection,
-        thread: { ...snapshot.projection.thread, suggestion: null },
+        thread: { ...snapshot.projection.thread, suggestion: null, inboxStatus: null },
         turnItems: snapshot.projection.turnItems.filter(guestVisibleItem).map(withoutFileText),
         visibleTurnItems: snapshot.projection.visibleTurnItems
           .filter((row) => guestVisibleItem(row.item))

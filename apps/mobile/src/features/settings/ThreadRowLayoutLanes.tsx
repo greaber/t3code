@@ -1,4 +1,5 @@
 import {
+  MOBILE_UNTRACKED_ROW_ITEMS,
   SIDEBAR_ROW_ITEMS,
   findSidebarRowToken,
   moveSidebarRowToken,
@@ -70,8 +71,8 @@ export function ThreadRowLayoutLanes(props: {
   };
   const itemLabel = (token: SidebarRowToken) =>
     m(SIDEBAR_ROW_ITEMS.find((item) => item.id === token.id)?.label ?? SIDEBAR_ROW_ITEMS[0].label);
-  // The thread list does not track terminals.
-  const shown = (line: SidebarRowLine) => layout[line].filter((token) => token.id !== "terminals");
+  const shown = (line: SidebarRowLine) =>
+    layout[line].filter((token) => !MOBILE_UNTRACKED_ROW_ITEMS.includes(token.id));
 
   const container = useRef<ViewRef>(null);
   const lanes = useRef(new Map<SidebarRowLine, ViewRef>());

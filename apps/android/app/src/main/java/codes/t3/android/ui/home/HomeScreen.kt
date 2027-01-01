@@ -26,13 +26,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
+import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.HourglassEmpty
+import androidx.compose.material.icons.outlined.Lightbulb
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Search
@@ -100,7 +105,9 @@ import codes.t3.android.ui.palette.CommandPaletteSheet
 import codes.t3.android.ui.theme.T3Colors
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 
 enum class ThreadFilter(val label: String) {
@@ -110,6 +117,15 @@ enum class ThreadFilter(val label: String) {
     Attention("Attention"),
     Pinned("Pinned"),
     Archived("Archived"),
+}
+
+/** Keeps the cards' ages right while nothing else redraws them. */
+private val minuteClock = flow {
+    while (true) {
+        val now = System.currentTimeMillis()
+        emit(now)
+        delay(60_000 - now % 60_000)
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -129,6 +145,7 @@ internal fun HomeScreen(
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val home = (LocalContext.current.applicationContext as T3Application).home
     val sidebar by home.sidebar.collectAsStateWithLifecycle()
+    val now by minuteClock.collectAsStateWithLifecycle(initialValue = System.currentTimeMillis())
     var expanded by rememberSaveable { mutableStateOf(listOf(Shelf.NeedsYou, Shelf.Pinned, Shelf.Active)) }
     var childrenOf by remember { mutableStateOf<ThreadKey?>(null) }
     val scope = rememberCoroutineScope()
@@ -515,6 +532,7 @@ internal fun HomeScreen(
                                 val env = envById[thread.environmentId]
                                 ThreadRowCard(
                                     row = row,
+                                    now = now,
                                     onShowChildren = { childrenOf = thread.key },
                                     project = project,
                                     env = env,
@@ -593,8 +611,9 @@ private fun ConnectionDot(connected: Int, reachable: Int, total: Int, hasAuthErr
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ThreadRowCard(
+internal fun ThreadRowCard(
     row: SidebarRow,
+    now: Long,
     onShowChildren: () -> Unit,
     project: ProjectEntity?,
     env: EnvironmentSummary?,
@@ -619,8 +638,30 @@ private fun ThreadRowCard(
         Shelf.Settled, Shelf.Archived, Shelf.Snoozed, Shelf.Offline -> false
         else -> true
     }
+    val waiting = thread.runtime == "idle" || thread.sidebar.blockedOnThreadWait == true
+    val status = when {
+        row.shelf == Shelf.Offline -> "Offline"
+        row.needsAttention && thread.hasPendingRequest -> when (thread.pendingRequestKind) {
+            // The card already shows each question.
+            "user_input", "user_only" -> if (row.facts.isEmpty() || thread.sidebar.questions.isNullOrEmpty()) "Needs input" else null
+            else -> "Approval needed"
+        }
+        row.childRequest -> "Child needs input"
+        attention && thread.sidebar.hasGuestRequest == true -> "Guest request"
+        attention && thread.planReady -> "Plan ready"
+        working && !isLive -> "Offline"
+        thread.runtime == "preparing" -> "Preparing"
+        // A card that says what the thread waits for needs no Waiting label.
+        waiting && row.facts.none { it.kind == ThreadFact.Kind.Waiting } -> "Waiting"
+        isLive && !waiting -> "Working"
+        failed -> "Failed"
+        woke -> "Woke"
+        else -> null
+    }
+    val wantsAttention = row.shelf != Shelf.Offline &&
+        (attention || row.shelf == Shelf.NeedsYou || failed || woke || row.unread && row.shelf <= Shelf.Working)
     val borderColor = when {
-        attention -> T3Colors.Warning.copy(alpha = 0.65f)
+        attention || row.asks -> T3Colors.Warning.copy(alpha = 0.65f)
         isLive -> T3Colors.Accent.copy(alpha = 0.45f)
         else -> T3Colors.Border
     }
@@ -651,7 +692,7 @@ private fun ThreadRowCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     val statusColor = when {
-                        attention -> T3Colors.Warning
+                        attention || row.asks -> T3Colors.Warning
                         isLive -> T3Colors.Accent
                         failed -> T3Colors.Destructive
                         else -> T3Colors.Subtle
@@ -715,12 +756,15 @@ private fun ThreadRowCard(
                             modifier = Modifier.size(13.dp),
                         )
                     }
+                    if (status == null && row.unread && row.shelf <= Shelf.Working) {
+                        Text("New", style = MaterialTheme.typography.labelSmall, color = T3Colors.Info)
+                    }
                     Text(
                         text = if (row.shelf == Shelf.Snoozed) {
                             val labels = remember(row.timestamp) { snoozeWakeLabels(row.timestamp) }
                             labels.collectAsStateWithLifecycle(snoozeWakeLabel(row.timestamp, System.currentTimeMillis())).value
                         } else {
-                            formatRelativeTime(thread.sidebar.activityAt ?: thread.updatedAt)
+                            formatRelativeTime(thread.sidebar.activityAt ?: thread.updatedAt, now)
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = if (row.shelf == Shelf.Snoozed) T3Colors.Info else T3Colors.Subtle,
@@ -732,46 +776,38 @@ private fun ThreadRowCard(
             Text(
                 text = thread.title,
                 style = MaterialTheme.typography.titleSmall,
+                fontWeight = if (wantsAttention) FontWeight.SemiBold else FontWeight.Normal,
                 color = T3Colors.Foreground,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
 
             val headline = row.suggestion?.headline?.takeIf { row.shelf == Shelf.NeedsYou }
-            val label = headline ?: when {
-                row.shelf == Shelf.Offline -> "Offline"
-                row.needsAttention && thread.hasPendingRequest -> when (thread.pendingRequestKind) {
-                    "user_input", "user_only" -> "Needs input"
-                    else -> "Approval needed"
-                }
-                row.childRequest -> "Child needs input"
-                attention && thread.sidebar.hasGuestRequest == true -> "Guest request"
-                attention && thread.planReady -> "Plan ready"
-                working && !isLive -> "Offline"
-                thread.runtime == "preparing" -> "Preparing"
-                thread.runtime == "idle" || thread.sidebar.blockedOnThreadWait == true -> "Waiting"
-                isLive -> "Working"
-                failed -> "Failed"
-                woke -> "Woke"
-                thread.runtime == "completed" && thread.lastVisitedAt != null &&
-                    (thread.sidebar.completedAt ?: 0L) > thread.lastVisitedAt -> "Done"
-                else -> null
+            (headline ?: status)?.let { label ->
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    color = when {
+                        headline != null -> T3Colors.Foreground
+                        attention -> T3Colors.Warning
+                        isLive -> T3Colors.Accent
+                        label == "Failed" -> T3Colors.Destructive
+                        else -> T3Colors.Info
+                    },
+                )
             }
-            if (label != null || thread.linkedPrNumber != null || row.children.isNotEmpty()) {
+            row.facts.forEach { FactLine(it) }
+
+            val opened = thread.sidebar.lastOpenedAt?.takeIf { row.shelf <= Shelf.Working }?.let { openedLabel(it, now) }
+            if (opened != null || thread.linkedPrNumber != null || row.children.isNotEmpty()) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (label != null) Text(
-                        text = label,
+                    if (opened != null) Text(
+                        text = opened,
                         style = MaterialTheme.typography.labelSmall,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
+                        color = T3Colors.Muted,
                         modifier = Modifier.weight(1f, fill = false),
-                        color = when {
-                            headline != null -> T3Colors.Foreground
-                            attention -> T3Colors.Warning
-                            isLive -> T3Colors.Accent
-                            label == "Failed" -> T3Colors.Destructive
-                            else -> T3Colors.Info
-                        },
                     )
                     thread.linkedPrNumber?.let {
                         Text("PR #$it", style = MaterialTheme.typography.labelSmall, color = T3Colors.Info)
@@ -856,6 +892,28 @@ private fun ThreadRowCard(
             onDismiss = { snoozeExpanded = false },
             onPick = onSnooze,
         )
+    }
+}
+
+private fun openedLabel(at: Long, now: Long): String {
+    if (at == 0L) return "Not opened yet"
+    val age = formatRelativeTime(at, now)
+    return if (age == "now") "Opened just now" else "Opened $age ago"
+}
+
+/** Wraps in full: a cut-off question says too little to act on. */
+@Composable
+private fun FactLine(fact: ThreadFact) {
+    val (icon, color) = when (fact.kind) {
+        ThreadFact.Kind.Ask -> Icons.AutoMirrored.Outlined.HelpOutline to T3Colors.Warning
+        ThreadFact.Kind.Waiting -> Icons.Outlined.HourglassEmpty to T3Colors.Muted
+        ThreadFact.Kind.Overdue -> Icons.Outlined.Alarm to T3Colors.Warning
+        ThreadFact.Kind.FollowUp -> Icons.Outlined.Lightbulb to T3Colors.Info
+        ThreadFact.Kind.Ready -> Icons.Outlined.Check to T3Colors.Accent
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Icon(icon, contentDescription = null, tint = color, modifier = Modifier.padding(top = 1.dp).size(14.dp))
+        Text(fact.text, style = MaterialTheme.typography.bodySmall, color = color)
     }
 }
 

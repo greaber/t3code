@@ -932,6 +932,23 @@ export function summarizeT3ToolCalls(
           );
       break;
     }
+    case "inbox-status": {
+      const count = selected.length;
+      label = done
+        ? resolve(
+            msg(
+              "{count, plural, one {Set the inbox status {count} time} other {Set the inbox status {count} times}}",
+              { count },
+            ),
+          )
+        : resolve(
+            msg(
+              "{count, plural, one {Tried to set the inbox status {count} time} other {Tried to set the inbox status {count} times}}",
+              { count },
+            ),
+          );
+      break;
+    }
     case "schedule-list": {
       const count = selected.length;
       label = done

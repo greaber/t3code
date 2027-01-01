@@ -251,7 +251,7 @@ const McpToolUseExpect = Schema.Struct({
    * `create_threads` entry. Each matches a different thread's request; no other thread is asked for.
    */
   newThreads: Schema.optional(Schema.Array(Schema.Unknown)),
-  /** The last step with tool calls includes this tool, then the turn ends. */
+  /** The last step with tool calls, setting the inbox row aside, includes this tool, then the turn ends. */
   endsTurnAfter: Schema.optional(Schema.String),
   /**
    * Regexes that no shell command may match. A command also carries the source of the scripts it
@@ -2520,6 +2520,13 @@ const matches = (expected: unknown, actual: unknown): boolean => {
   );
 };
 
+/** Recording what the inbox row says is part of ending a turn, and so is loading the tool for it. */
+const setsInboxRow = (call: Pick<Call, "tool" | "input">) =>
+  call.tool === "t3_inbox_status" ||
+  (call.tool === "ToolSearch" &&
+    isRecord(call.input) &&
+    /^(?:select:)?(?:mcp__t3-code__)?t3_inbox_status$/.test(valueText(call.input.query)));
+
 const matchesEach = (
   expected: ReadonlyArray<unknown>,
   actual: unknown,
@@ -2698,8 +2705,9 @@ export const gradeSample = (
     );
   }
   if (expect.endsTurnAfter !== undefined) {
-    const lastStep = Math.max(-1, ...calls.map((call) => call.step));
-    const last = calls.filter((call) => call.step === lastStep).map((call) => call.tool);
+    const work = calls.filter((call) => !setsInboxRow(call));
+    const lastStep = Math.max(-1, ...work.map((call) => call.step));
+    const last = work.filter((call) => call.step === lastStep).map((call) => call.tool);
     const ended = run.stopReason === "end_turn" && last.includes(expect.endsTurnAfter);
     add(`endsTurnAfter ${expect.endsTurnAfter}`, ended);
   }

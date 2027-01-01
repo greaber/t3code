@@ -334,6 +334,12 @@ it.effect("brings a settled thread back when its guest sends a request", () =>
       guestName: "Sam",
     });
     yield* orchestrator.dispatch({
+      type: "thread.inbox-status.set",
+      commandId: CommandId.make("ask"),
+      threadId,
+      status: { asks: ["Which order?"], waitingFor: [], followUps: ["Tidy up"] },
+    });
+    yield* orchestrator.dispatch({
       type: "thread.settle",
       commandId: CommandId.make("settle"),
       threadId,
@@ -353,5 +359,6 @@ it.effect("brings a settled thread back when its guest sends a request", () =>
     const { thread } = yield* projections.getThreadProjection(threadId);
     assert.isNull(thread.settledOverride);
     assert.isNull(thread.settledAt);
+    assert.deepInclude(thread.inboxStatus, { asks: [], followUps: ["Tidy up"] });
   }).pipe(Effect.provide(layerTest)),
 );

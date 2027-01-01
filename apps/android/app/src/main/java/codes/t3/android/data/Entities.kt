@@ -7,6 +7,9 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 import androidx.room.TypeConverter
 import androidx.room.TypeConverters
+import codes.t3.android.protocol.HeldWork
+import codes.t3.android.protocol.InboxConverters
+import codes.t3.android.protocol.InboxStatus
 import codes.t3.android.protocol.RecordingTranscript
 import codes.t3.android.protocol.UserQuestion
 import kotlinx.serialization.Serializable
@@ -116,6 +119,8 @@ data class SidebarInfo(
     val snoozedAt: Long? = null,
     val snoozedUntil: Long? = null,
     val questionAt: Long? = null,
+    /** What the pending question request asks; null when the server doesn't say. */
+    @field:TypeConverters(InboxConverters::class) val questions: List<String>? = null,
     val parentEnvironmentId: String? = null,
     val parentThreadId: String? = null,
     val continuedEnvironmentId: String? = null,
@@ -129,6 +134,12 @@ data class SidebarInfo(
     val quietStop: Boolean? = null,
     /** The thread's suggestion as the server sent it; see ThreadSuggestion. */
     val suggestionJson: String? = null,
+    @field:TypeConverters(InboxConverters::class) val inboxStatus: InboxStatus? = null,
+    @field:TypeConverters(InboxConverters::class) val heldWork: HeldWork? = null,
+    /** When the run that answers the user's last message ended; sent only while the thread reports a wait. */
+    val answeredAt: Long? = null,
+    /** When the user last had the thread open: 0 for never, null if its server doesn't say. */
+    val lastOpenedAt: Long? = null,
 ) {
     // A delegate's link may still be answerable after it has returned its result.
     fun finishedDelegateCard(kind: String?) =

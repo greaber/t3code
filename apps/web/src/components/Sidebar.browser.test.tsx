@@ -24,6 +24,7 @@ import {
   type LocalApi,
   ProjectId,
   ProviderInstanceId,
+  RunId,
   ThreadId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
@@ -549,6 +550,90 @@ describe("sidebar coordinator", () => {
   });
 });
 
+describe("sidebar inbox status", () => {
+  it("shows each ask, wait and follow-up in full, and sorts the threads by them", async () => {
+    await using _viewport = await useDesktopViewport();
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+    const web = project("web");
+    const status = { asks: [], waitingFor: [], followUps: [], askedAt: null };
+    const finished = {
+      latestRun: {
+        runId: RunId.make("run"),
+        status: "completed" as const,
+        requestedAt: "2026-01-01T00:00:00.000Z",
+        startedAt: "2026-01-01T00:00:00.000Z",
+        completedAt: "2026-01-01T00:00:05.000Z",
+        assistantMessageId: null,
+      },
+      lastVisitedAt: "2026-01-02T00:00:00.000Z",
+    };
+    const ask = "Should the importer keep supporting CSV files without a header row at the top?";
+    const followUp = "Skip the size probe for small uploads, which saves about 0.3 s each";
+    vi.mocked(useProjects).mockReturnValue([web]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      {
+        ...threadShell(web.id, 0),
+        ...finished,
+        inboxStatus: { ...status, asks: [ask], askedAt: "2026-01-01T00:00:05.000Z" },
+      },
+      {
+        ...threadShell(web.id, 1),
+        ...finished,
+        lastVisitedAt: "2026-01-01T00:00:01.000Z",
+        inboxStatus: { ...status, followUps: [followUp] },
+      },
+      {
+        ...threadShell(web.id, 2),
+        ...finished,
+        inboxStatus: {
+          ...status,
+          waitingFor: [{ what: "the retry limit", until: "2999-01-01T00:00:00.000Z" }],
+        },
+      },
+      { ...threadShell(web.id, 3), ...finished, inboxStatus: status },
+    ]);
+    stack.defer(() => {
+      vi.mocked(useProjects).mockReset();
+      vi.mocked(useQuietThreadShells).mockReset();
+    });
+    await using screen = await render(
+      <SidebarProvider>
+        <div className="flex w-64 min-w-0 flex-col overflow-hidden">
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </div>
+      </SidebarProvider>,
+      { router: "/" },
+    );
+    const working = screen.getByRole("button", { name: "Working 1" });
+    if (working.element().getAttribute("aria-expanded") !== "true") await userEvent.click(working);
+    await expect.element(screen.getByText("Waiting for: the retry limit")).toBeVisible();
+    await expect.element(screen.getByText("Ready to settle")).toBeVisible();
+    const order = [...screen.container.querySelectorAll<HTMLElement>("[data-thread-item]")];
+    expect(order.map((item) => item.dataset.threadItem?.slice(-1))).toEqual(["0", "1", "3", "2"]);
+
+    for (const text of [ask, `Follow-up: ${followUp}`]) {
+      const line = screen.getByText(text, { exact: true }).element();
+      // Wrapped onto more lines, not cut off or covered by the next card.
+      expect(line.getBoundingClientRect().height).toBeGreaterThan(20);
+      expect(line.scrollWidth).toBeLessThanOrEqual(line.clientWidth);
+      const card = line.closest("[data-testid=sidebar-row-card]")!;
+      expect(line.getBoundingClientRect().bottom).toBeLessThan(card.getBoundingClientRect().bottom);
+    }
+    const weight = (title: string) =>
+      Number(
+        getComputedStyle(screen.getByText(title, { exact: true }).first().element()).fontWeight,
+      );
+    // Bold means something to read or do; the other two have neither.
+    expect(weight("Thread 0")).toBeGreaterThan(weight("Thread 2"));
+    expect(weight("Thread 1")).toBeGreaterThan(weight("Thread 3"));
+    await expect.element(screen.getByText("New", { exact: true })).toBeVisible();
+  });
+});
+
 describe("sidebar settle and advance", () => {
   it("advances from the parent row when settling an open linked delegated task", async () => {
     using stack = new DisposableStack();
@@ -1022,6 +1107,7 @@ describe("sidebar thread card layout", () => {
           "subagents",
           "pullRequest",
           "issues",
+          "opened",
         ],
         keep: ["middle", "bottom"],
       },

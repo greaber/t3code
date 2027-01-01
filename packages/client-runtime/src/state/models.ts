@@ -210,9 +210,13 @@ export interface EnvironmentThreadShell {
   readonly blockedOnThreadWait?: boolean;
   readonly latestUserMessageAt: string | null;
   readonly latestUserAuthoredMessageAt?: string | null;
+  /** When the run that answers that message ended; present only while the thread reports a wait. */
+  readonly latestUserAuthoredRunCompletedAt?: string | null;
   readonly hasPendingApprovals: boolean;
   readonly hasPendingUserInput: boolean;
   readonly pendingUserInputAt?: string | null;
+  /** What the pending question request asks; absent or empty when the server does not say. */
+  readonly pendingQuestions?: ReadonlyArray<string>;
   readonly pendingSubagentRequest?: PendingSubagentRequest | null;
   /** Guest messages waiting for the owner to send or dismiss. */
   readonly pendingGuestMessageCount?: number;
@@ -248,6 +252,8 @@ export interface EnvironmentThreadShell {
    * local visited state they keep.
    */
   readonly lastVisitedAt?: string | null;
+  /** What the agent says it wants from the user or waits for; null or absent when it said nothing. */
+  readonly inboxStatus?: import("@t3tools/contracts").OrchestrationV2InboxStatus | null;
   /** Server-tracked open history for search ranking. */
   readonly opens?: import("@t3tools/contracts").OrchestrationV2ThreadOpens | null;
   readonly titleRegeneration?: { readonly requestId: string; readonly startedAt: string } | null;
@@ -380,6 +386,11 @@ export function presentThreadShell(
     ...(thread.latestUserAuthoredMessageAt === undefined
       ? {}
       : { latestUserAuthoredMessageAt: nullableIso(thread.latestUserAuthoredMessageAt) }),
+    ...(thread.latestUserAuthoredRunCompletedAt === undefined
+      ? {}
+      : {
+          latestUserAuthoredRunCompletedAt: nullableIso(thread.latestUserAuthoredRunCompletedAt),
+        }),
     hasPendingApprovals:
       thread.pendingRuntimeRequest !== null &&
       thread.pendingRuntimeRequest.kind !== "user_input" &&
@@ -390,6 +401,7 @@ export function presentThreadShell(
       thread.pendingRuntimeRequest?.kind === "user_input"
         ? iso(thread.pendingRuntimeRequest.createdAt)
         : null,
+    pendingQuestions: thread.pendingRuntimeRequest?.questions ?? [],
     pendingSubagentRequest,
     pendingGuestMessageCount: thread.pendingGuestMessageCount ?? 0,
     hasActionableProposedPlan: thread.hasActionableProposedPlan,
@@ -414,6 +426,7 @@ export function presentThreadShell(
     ...(thread.lastVisitedAt === undefined
       ? {}
       : { lastVisitedAt: nullableIso(thread.lastVisitedAt) }),
+    inboxStatus: thread.inboxStatus ?? null,
     opens: thread.opens ?? null,
     titleRegeneration:
       thread.titleRegeneration == null

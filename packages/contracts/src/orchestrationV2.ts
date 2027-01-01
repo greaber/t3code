@@ -567,6 +567,22 @@ export const OrchestrationV2ThreadSuggestion = Schema.Struct({
 });
 export type OrchestrationV2ThreadSuggestion = typeof OrchestrationV2ThreadSuggestion.Type;
 
+/**
+ * What a thread's agent says it wants from the user or waits for. Its row in the thread list shows this.
+ * The tool that records it limits the lines; readers don't, so a limit can change.
+ */
+export const OrchestrationV2InboxStatus = Schema.Struct({
+  /** Answers, decisions or actions only the user can give. A message from the user clears them. */
+  asks: Schema.Array(Schema.String),
+  /** Waits T3 Code cannot see. After `until` the thread returns to the inbox, so none gets lost. */
+  waitingFor: Schema.Array(Schema.Struct({ what: Schema.String, until: IsoDateTime })),
+  /** With nothing in any list, the work is done and the thread is ready to settle. */
+  followUps: Schema.Array(Schema.String),
+  /** When the oldest unanswered ask was made; null without one. */
+  askedAt: Schema.NullOr(IsoDateTime),
+});
+export type OrchestrationV2InboxStatus = typeof OrchestrationV2InboxStatus.Type;
+
 const SuggestionHistory = Schema.Struct({
   suggestion: OrchestrationV2ThreadSuggestion,
   outcome: Schema.Literals(["message", "dismissed"]),
@@ -636,6 +652,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   lastSnoozeWakeAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
   suggestion: Schema.optional(Schema.NullOr(OrchestrationV2ThreadSuggestion)),
+  inboxStatus: Schema.optional(Schema.NullOr(OrchestrationV2InboxStatus)),
   guestShare: Schema.optional(Schema.NullOr(ThreadGuestShare)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -2643,6 +2660,8 @@ export const OrchestrationV2PendingRuntimeRequestSummary = Schema.Struct({
   blocking: Schema.optional(Schema.Boolean),
   /** Secret and link cards: only the user can answer them, never a coordinating agent. */
   userOnly: Schema.optional(Schema.Boolean),
+  /** What a question request asks, one line each. Absent from older servers. */
+  questions: Schema.optional(Schema.Array(Schema.String)),
 });
 export type OrchestrationV2PendingRuntimeRequestSummary =
   typeof OrchestrationV2PendingRuntimeRequestSummary.Type;
@@ -2707,6 +2726,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   latestUserMessageAt: Schema.NullOr(Schema.DateTimeUtc),
   /** Excludes wakes and agent messages that advance latestUserMessageAt through the user role. */
   latestUserAuthoredMessageAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
+  /** When the run that answers that message ended. Sent only while the thread reports a wait. */
+  latestUserAuthoredRunCompletedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   hasActionableProposedPlan: Schema.Boolean,
   pendingBackgroundTasks: Schema.optional(Schema.Array(OrchestrationV2PendingBackgroundTask)).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
@@ -2727,6 +2748,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
   suggestion: Schema.optional(Schema.NullOr(OrchestrationV2ThreadSuggestion)),
+  inboxStatus: Schema.optional(Schema.NullOr(OrchestrationV2InboxStatus)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   pinOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
@@ -4149,6 +4171,13 @@ const OrchestrationV2InternalCommand = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     suggestion: Schema.NullOr(OrchestrationV2ThreadSuggestion),
+  }),
+  // The thread's agent sends this through its MCP tool.
+  Schema.Struct({
+    type: Schema.Literal("thread.inbox-status.set"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    status: OrchestrationV2InboxStatus.mapFields(({ askedAt: _askedAt, ...lists }) => lists),
   }),
   // The server issues this after checking the value against the run's declared schema.
   Schema.Struct({

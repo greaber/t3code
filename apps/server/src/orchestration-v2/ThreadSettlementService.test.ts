@@ -195,6 +195,46 @@ describe("isAutoSettlementCandidate", () => {
     );
   });
 
+  it.each([
+    ["an unanswered ask", { asks: ["Which order?"] }, false],
+    ["a wait that isn't over", { waitingFor: [{ what: "a", minutes: 1 }] }, false],
+    [
+      "an overdue wait, which the user has to hear about",
+      { waitingFor: [{ what: "a", minutes: -1 }] },
+      false,
+    ],
+    ["follow-ups only", { followUps: ["Tidy up"] }, true],
+  ] as const)("with %s", (_, lists, settles) => {
+    const inboxStatus = {
+      asks: "asks" in lists ? lists.asks : [],
+      followUps: "followUps" in lists ? lists.followUps : [],
+      waitingFor: ("waitingFor" in lists ? lists.waitingFor : []).map(({ what, minutes }) => ({
+        what,
+        until: DateTime.formatIso(at(minutes * 60_000)),
+      })),
+      askedAt: null,
+    };
+    expect(ThreadSettlementService.isAutoSettlementCandidate(shell({ inboxStatus }), NOW_MS)).toBe(
+      settles,
+    );
+  });
+
+  it("wakes a snoozed thread for an ask made since, not for one the user snoozed", () => {
+    const asked = (minutes: number) =>
+      shell({
+        snoozedUntil: at(60 * 60 * 1_000),
+        snoozedAt: at(-60 * 60 * 1_000),
+        inboxStatus: {
+          asks: ["Which order?"],
+          waitingFor: [],
+          followUps: [],
+          askedAt: DateTime.formatIso(at(minutes * 60_000)),
+        },
+      });
+    expect(ThreadSettlementService.isSnoozed(asked(-1), NOW_MS)).toBe(false);
+    expect(ThreadSettlementService.isSnoozed(asked(-120), NOW_MS)).toBe(true);
+  });
+
   it("keeps snoozed threads parked until a fresh failure or timer wake", () => {
     const snoozed = shell({
       snoozedUntil: at(60 * 60 * 1_000),

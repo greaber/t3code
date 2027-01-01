@@ -23,6 +23,7 @@ export type T3McpToolSummaryAction =
   | "thread-interrupt"
   | "workflow-stop"
   | "background-wait"
+  | "inbox-status"
   | "thread-configuration"
   | "thread-configure"
   | "thread-fork"
@@ -247,6 +248,7 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
     ["Update", "Updating", "Updated", "background waits"],
     "background-wait",
   ),
+  t3_inbox_status: tool(["Set", "Setting", "Set", "the inbox status"], "inbox-status"),
   t3_thread_interrupt: tool(
     ["Interrupt", "Interrupting", "Requested an interrupt of", "a T3 thread"],
     "thread-interrupt",

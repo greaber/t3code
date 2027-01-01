@@ -1,5 +1,7 @@
 // @effect-diagnostics globalTimers:off - Shelf placement timers run in web and native clients, outside an Effect runtime.
+import { MAX_TIMEOUT_MS } from "../clock.ts";
 import { threadRuntimeIsActive, type EnvironmentThreadShell } from "./models.ts";
+import { overdueAt, wantsDecision } from "./threadInboxStatus.ts";
 import { toSortableTimestamp } from "./threadSort.ts";
 import { effectiveSnoozed } from "./threadSettled.ts";
 
@@ -13,13 +15,59 @@ type WorkingThreadInput = Pick<
   | "latestRun"
   | "runtime"
   | "remoteWorking"
+  | "inboxStatus"
+  | "latestUserAuthoredMessageAt"
+  | "latestUserAuthoredRunCompletedAt"
+  | "lastVisitedAt"
+  | "pendingGuestMessageCount"
 >;
 
-export function isThreadWorking(thread: WorkingThreadInput): boolean {
+const clockMs = () => {
+  // @effect-diagnostics-next-line globalDate:off - Waits and grace periods end on wall-clock time shared by web and native clients.
+  return Date.now();
+};
+
+/** Whether the latest run answers the user, rather than a wake or another agent's message. */
+function runAnswersUser(thread: WorkingThreadInput): boolean {
+  if (thread.latestUserAuthoredMessageAt === undefined) return true;
+  const sentAt = toSortableTimestamp(thread.latestUserAuthoredMessageAt ?? undefined);
+  const requestedAt = toSortableTimestamp(thread.latestRun?.requestedAt ?? undefined);
+  return sentAt !== null && (requestedAt === null || sentAt >= requestedAt);
+}
+
+const isOverdue = (thread: Pick<EnvironmentThreadShell, "inboxStatus">, nowMs: number) =>
+  (overdueAt(thread.inboxStatus) ?? Infinity) <= nowMs;
+
+/** Waits T3 Code can't see keep a thread in Working only while it has nothing for the user. */
+const onlyWaits = (thread: WorkingThreadInput) =>
+  (thread.inboxStatus?.waitingFor.length ?? 0) > 0 &&
+  thread.latestRun?.status === "completed" &&
+  !wantsDecision(thread);
+
+/** A waiting thread answered the user, who hasn't read it. Its server says when only while it waits. */
+function hasUnreadAnswer(thread: WorkingThreadInput): boolean {
+  const answeredAt = toSortableTimestamp(thread.latestUserAuthoredRunCompletedAt ?? undefined);
+  const visitedAt = toSortableTimestamp(thread.lastVisitedAt ?? undefined);
+  return answeredAt !== null && visitedAt !== null && answeredAt > visitedAt;
+}
+
+/** Whether the thread has nothing for the user and carries on by itself. */
+export function isThreadWorking(thread: WorkingThreadInput, nowMs = clockMs()): boolean {
   if (thread.hasPendingApprovals || thread.hasPendingUserInput) return false;
   if (thread.pendingSubagentRequest != null) return false;
+  const active = thread.remoteWorking === true || threadRuntimeIsActive(thread.runtime);
+  const status = thread.inboxStatus;
+  if (status != null) {
+    if (status.asks.length > 0) return false;
+    // Background wakes must not move a thread with follow-ups in and out of the inbox, and work
+    // on another machine is not this thread answering.
+    const answering = threadRuntimeIsActive(thread.runtime) && runAnswersUser(thread);
+    if (status.followUps.length > 0 && !answering) return false;
+    if (hasUnreadAnswer(thread)) return false;
+  }
   if (thread.remoteWorking) return true;
-  if (!threadRuntimeIsActive(thread.runtime) && thread.runtime?.status !== "idle") return false;
+  if (!active && isOverdue(thread, nowMs)) return false;
+  if (!active && thread.runtime?.status !== "idle") return onlyWaits(thread);
   const run = thread.latestRun;
   const runSettled =
     run !== null &&
@@ -53,13 +101,14 @@ export function asLaunchingThread<T extends EnvironmentThreadShell>(thread: T): 
 
 type InboxThreadInput = Pick<
   EnvironmentThreadShell,
-  "id" | "environmentId" | "createdAt" | "unsettledAt" | "latestRun"
+  "id" | "environmentId" | "createdAt" | "unsettledAt" | "latestRun" | "inboxStatus"
 >;
 
 export function sortInboxThreadsByReturn<T extends InboxThreadInput>(
   threads: readonly T[],
   observedReturnAt?: (thread: T) => number | undefined,
 ): T[] {
+  const now = clockMs();
   const timestamps = new Map(
     threads.map((thread) => [
       thread,
@@ -68,6 +117,7 @@ export function sortInboxThreadsByReturn<T extends InboxThreadInput>(
         toSortableTimestamp(thread.unsettledAt ?? undefined) ?? 0,
         toSortableTimestamp(thread.latestRun?.requestedAt ?? undefined) ?? 0,
         toSortableTimestamp(thread.latestRun?.completedAt ?? undefined) ?? 0,
+        isOverdue(thread, now) ? overdueAt(thread.inboxStatus)! : 0,
         observedReturnAt?.(thread) ?? 0,
       ),
     ]),
@@ -154,6 +204,8 @@ export function createInboxReturnTracker() {
     {
       working: boolean;
       deadline: number | null;
+      /** When a wait the thread reported runs out, which no shell update announces. */
+      overdueAt: number | null;
       placement: string | null;
       endedAt: number | null;
     }
@@ -162,33 +214,32 @@ export function createInboxReturnTracker() {
   const listeners = new Set<() => void>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let version = 0;
-  const now = () => {
-    // @effect-diagnostics-next-line globalDate:off - The grace deadline is wall-clock time shared by web and native clients.
-    return Date.now();
-  };
   const schedule = () => {
     clearTimeout(timer);
     timer = undefined;
     let next = Infinity;
     for (const state of states.values()) {
       if (state.deadline !== null) next = Math.min(next, state.deadline);
+      if (state.working && state.overdueAt !== null) next = Math.min(next, state.overdueAt);
     }
     if (next === Infinity) return;
     timer = setTimeout(
       () => {
-        const at = now();
+        const at = clockMs();
         for (const [key, state] of states) {
           if (state.deadline !== null && state.deadline <= at) {
             state.working = false;
             state.deadline = null;
             returns.set(key, at);
           }
+          // Listeners observe again, and that decides where the thread goes.
+          if (state.overdueAt !== null && state.overdueAt <= at) state.overdueAt = null;
         }
         schedule();
         version++;
         for (const listener of listeners) listener();
       },
-      Math.max(0, next - now()),
+      Math.min(Math.max(0, next - clockMs()), MAX_TIMEOUT_MS),
     );
   };
   return {
@@ -208,17 +259,17 @@ export function createInboxReturnTracker() {
         timer = undefined;
         states.clear();
         returns.clear();
-        return { isWorking: isThreadWorking, returnedAt: () => undefined };
+        return { isWorking: (thread) => isThreadWorking(thread), returnedAt: () => undefined };
       }
       const present = new Set<string>();
-      const at = now();
+      const at = clockMs();
       // @effect-diagnostics-next-line globalDate:off - Snooze checks compare wall-clock ISO times.
       const observedAt = new Date(at).toISOString();
       for (const thread of threads) {
         const key = keyOf(thread);
         present.add(key);
         const previous = states.get(key);
-        const actual = isThreadWorking(thread);
+        const actual = isThreadWorking(thread, at);
         const placement =
           actual || previous?.working
             ? JSON.stringify([
@@ -237,6 +288,7 @@ export function createInboxReturnTracker() {
           thread.hasPendingUserInput ||
           thread.pendingSubagentRequest != null ||
           (thread.pendingGuestMessageCount ?? 0) > 0 ||
+          (thread.inboxStatus?.asks.length ?? 0) > 0 ||
           (thread.interactionMode === "plan" && thread.hasActionableProposedPlan) ||
           thread.runtime?.lastError != null ||
           thread.latestRun?.status === "failed";
@@ -258,7 +310,14 @@ export function createInboxReturnTracker() {
             : null;
         const working = actual || (deadline !== null && deadline > at);
         if (previous?.working && !working) returns.set(key, at);
-        states.set(key, { working, deadline: working ? deadline : null, placement, endedAt });
+        const runsOutAt = overdueAt(thread.inboxStatus);
+        states.set(key, {
+          working,
+          deadline: working ? deadline : null,
+          overdueAt: runsOutAt !== null && runsOutAt > at ? runsOutAt : null,
+          placement,
+          endedAt,
+        });
       }
       for (const key of states.keys()) {
         if (!present.has(key)) {

@@ -216,6 +216,9 @@ export const hiddenFromOutsideClients = (): boolean => {
   return scope === undefined || scope.thread !== undefined;
 };
 
+/** `hiddenFromOutsideClients` and `hiddenFromSubagents`: only a thread with its own row in the inbox. */
+export const inboxThreadsOnly = (): boolean => hiddenFromOutsideClients() && hiddenFromSubagents();
+
 /** `hiddenFromOutsideClients`, and hidden from a thread whose provider cannot hold for background work. */
 export const hiddenWithoutBackgroundWait = (): boolean => {
   const fiber = Fiber.getCurrent();

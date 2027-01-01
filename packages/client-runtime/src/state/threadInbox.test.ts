@@ -79,6 +79,62 @@ describe("createInboxReturnTracker", () => {
     unsubscribe();
   });
 
+  it("returns a waiting thread when its wait runs out, without another shell event", () => {
+    const tracker = createInboxReturnTracker();
+    const notify = vi.fn();
+    const unsubscribe = tracker.subscribe(notify);
+    const waiting = {
+      ...thread("a", false),
+      latestRun: {
+        runId: RunId.make("waits"),
+        status: "completed" as const,
+        requestedAt: "1970-01-01T00:00:02.000Z",
+        startedAt: "1970-01-01T00:00:02.000Z",
+        completedAt: "1970-01-01T00:00:09.000Z",
+        assistantMessageId: null,
+      },
+      inboxStatus: {
+        asks: [],
+        waitingFor: [{ what: "the fix", until: "1970-01-01T00:10:00.000Z" }],
+        followUps: [],
+        askedAt: null,
+      },
+    };
+    expect(tracker.observe([waiting]).isWorking(waiting)).toBe(true);
+    vi.advanceTimersByTime(589_999);
+    expect(notify).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(notify).toHaveBeenCalledTimes(1);
+    // What it waited for may arrive just then, so it gets the usual grace.
+    tracker.observe([waiting]);
+    vi.advanceTimersByTime(2_000);
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(tracker.observe([waiting]).isWorking(waiting)).toBe(false);
+    expect(tracker.returnedAt(waiting)).toBe(602_000);
+    unsubscribe();
+  });
+
+  it("sleeps until a deadline that is further away than a timer can wait", () => {
+    const tracker = createInboxReturnTracker();
+    const notify = vi.fn();
+    tracker.subscribe(notify);
+    const until = "2999-01-01T00:00:00.000Z";
+    tracker.observe([
+      {
+        ...thread("a", true),
+        inboxStatus: {
+          asks: [],
+          waitingFor: [{ what: "the fix", until }],
+          followUps: [],
+          askedAt: null,
+        },
+      },
+    ]);
+    vi.advanceTimersByTime(60_000);
+    expect(notify).not.toHaveBeenCalled();
+    tracker.observe(null);
+  });
+
   it("moves a thread whose run ended long ago at once, as after a reconnect", () => {
     const tracker = createInboxReturnTracker();
     const finished = {
@@ -248,6 +304,32 @@ describe("createInboxReturnTracker", () => {
       "b",
       "a",
     ]);
+  });
+
+  it("sorts an overdue thread by its deadline when nobody saw it return", () => {
+    vi.setSystemTime(Date.parse("1970-01-01T02:00:00Z"));
+    const ended = (id: string, completedAt: string, until?: string) => ({
+      ...thread(id, false),
+      createdAt: "1970-01-01T00:00:00Z",
+      latestRun: {
+        runId: RunId.make(id),
+        status: "completed" as const,
+        requestedAt: completedAt,
+        startedAt: completedAt,
+        completedAt,
+        assistantMessageId: null,
+      },
+      inboxStatus:
+        until === undefined
+          ? null
+          : { asks: [], waitingFor: [{ what: "a fix", until }], followUps: ["x"], askedAt: null },
+    });
+    const sorted = sortInboxThreadsByReturn([
+      ended("open-wait", "1970-01-01T00:10:00Z", "1970-01-01T03:00:00Z"),
+      ended("done", "1970-01-01T00:30:00Z"),
+      ended("overdue", "1970-01-01T00:20:00Z", "1970-01-01T01:00:00Z"),
+    ]);
+    expect(sorted.map(({ id }) => id)).toEqual(["overdue", "done", "open-wait"]);
   });
 
   it("cancels pending timers for removed threads and disabled shelves", () => {

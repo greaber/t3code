@@ -246,6 +246,7 @@ export type ProjectionSettlementCandidate = Pick<
   | "pinnedAt"
   | "autoSettleDisabledAt"
   | "suggestion"
+  | "inboxStatus"
   | "snoozedUntil"
   | "snoozedAt"
   | "latestRunId"
@@ -1397,10 +1398,12 @@ type ShellThreadRow = {
   readonly blocking_run_usage_limit_continuation: number;
   readonly blocking_failure_payload_json: string | null;
   readonly pending_request_payload_json: string | null;
+  readonly pending_question_payload_json: string | null;
   readonly pending_secret_request_payload_json: string | null;
   readonly pending_link_request_payload_json: string | null;
   readonly latest_user_message_at: string | null;
   readonly latest_user_authored_message_at: string | null;
+  readonly latest_user_authored_run_completed_at: string | null;
   readonly has_actionable_proposed_plan: number;
 };
 
@@ -1940,8 +1943,12 @@ function buildVisibleTurnItems(input: {
   );
 }
 
+// Long enough for any question a person would write, short enough for a thread list.
+const MAX_SHELL_QUESTION_LENGTH = 1_000;
+
 function pendingRuntimeRequestSummary(
   request: OrchestrationV2ThreadProjection["runtimeRequests"][number] | null,
+  questionItem: OrchestrationV2TurnItem | null,
 ): OrchestrationV2PendingRuntimeRequestSummary | null {
   if (request === null) return null;
   return {
@@ -1949,6 +1956,16 @@ function pendingRuntimeRequestSummary(
     kind: request.kind,
     createdAt: request.createdAt,
     blocking: request.responseCapability.type !== "message",
+    ...(questionItem?.type === "user_input_request" && questionItem.requestId === request.id
+      ? {
+          questions: questionItem.questions.map(({ question }) => {
+            const line = question.replace(/\s+/gu, " ").trim();
+            return line.length > MAX_SHELL_QUESTION_LENGTH
+              ? `${line.slice(0, MAX_SHELL_QUESTION_LENGTH).trimEnd()}…`
+              : line;
+          }),
+        }
+      : {}),
   };
 }
 
@@ -2013,14 +2030,21 @@ export function threadShellFromProjection(
     runs.filter(isActivityRunForShell).toSorted((left, right) => right.ordinal - left.ordinal)[0] ??
     null;
   const liveRunIds = new Set(runs.filter(isActivityRunForShell).map((run) => run.id));
-  let pendingRuntimeRequest = pendingRuntimeRequestSummary(
+  const pendingRequest =
     projection.runtimeRequests
       .filter((request) => request.status === "pending")
       .toSorted(
         (left, right) =>
           Number(left.kind === "user_input") - Number(right.kind === "user_input") ||
           DateTime.toEpochMillis(right.createdAt) - DateTime.toEpochMillis(left.createdAt),
-      )[0] ?? null,
+      )[0] ?? null;
+  let pendingRuntimeRequest = pendingRuntimeRequestSummary(
+    pendingRequest,
+    pendingRequest?.kind === "user_input"
+      ? (projection.turnItems.find(
+          (item) => item.type === "user_input_request" && item.requestId === pendingRequest.id,
+        ) ?? null)
+      : null,
   );
 
   const userMessages = projection.messages
@@ -2029,8 +2053,8 @@ export function threadShellFromProjection(
       (left, right) =>
         DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
     );
-  const latestUserAuthoredMessageAt =
-    userMessages.find((message) => message.createdBy === "user")?.updatedAt ?? null;
+  const latestUserAuthoredMessage = userMessages.find((message) => message.createdBy === "user");
+  const latestUserAuthoredMessageAt = latestUserAuthoredMessage?.updatedAt ?? null;
   const latestCompletedRunRequestedAt =
     runs
       .filter((run) => run.status === "completed")
@@ -2145,6 +2169,13 @@ export function threadShellFromProjection(
     latestVisibleMessage: null,
     latestUserMessageAt: latestUserMessage?.updatedAt ?? null,
     latestUserAuthoredMessageAt,
+    ...(projection.thread.inboxStatus?.waitingFor.length
+      ? {
+          latestUserAuthoredRunCompletedAt:
+            projection.runs.find((run) => run.id === latestUserAuthoredMessage?.runId)
+              ?.completedAt ?? null,
+        }
+      : {}),
     hasActionableProposedPlan: projection.plans.some(
       (plan) => plan.kind === "proposed_plan" && plan.status === "active",
     ),
@@ -2181,6 +2212,9 @@ export function threadShellFromProjection(
     lastTitleRegeneration: projection.thread.lastTitleRegeneration ?? null,
     limitRecovery: projection.thread.limitRecovery ?? null,
     ...(projection.thread.suggestion == null ? {} : { suggestion: projection.thread.suggestion }),
+    ...(projection.thread.inboxStatus == null
+      ? {}
+      : { inboxStatus: projection.thread.inboxStatus }),
     deletedAt: projection.thread.deletedAt,
   };
 }
@@ -2282,6 +2316,7 @@ type ShellThreadState = {
   readonly pendingRuntimeRequest: OrchestrationV2PendingRuntimeRequestSummary | null;
   readonly latestUserMessageAt: DateTime.Utc | null;
   readonly latestUserAuthoredMessageAt: DateTime.Utc | null;
+  readonly latestUserAuthoredRunCompletedAt: DateTime.Utc | null;
   readonly hasActionableProposedPlan: boolean;
   readonly pendingBackgroundTasks: OrchestrationV2ThreadShell["pendingBackgroundTasks"];
   readonly providerInstanceHistory: OrchestrationV2ThreadShell["providerInstanceHistory"];
@@ -2465,6 +2500,9 @@ function shellFromState(input: {
     latestVisibleMessage: null,
     latestUserMessageAt: input.state.latestUserMessageAt,
     latestUserAuthoredMessageAt: input.state.latestUserAuthoredMessageAt,
+    ...(input.state.thread.inboxStatus?.waitingFor.length
+      ? { latestUserAuthoredRunCompletedAt: input.state.latestUserAuthoredRunCompletedAt }
+      : {}),
     hasActionableProposedPlan: input.state.hasActionableProposedPlan,
     pendingBackgroundTasks: input.state.pendingBackgroundTasks,
     providerInstanceHistory: input.state.providerInstanceHistory,
@@ -2493,6 +2531,9 @@ function shellFromState(input: {
     lastTitleRegeneration: input.state.thread.lastTitleRegeneration ?? null,
     limitRecovery: input.state.thread.limitRecovery ?? null,
     ...(input.state.thread.suggestion == null ? {} : { suggestion: input.state.thread.suggestion }),
+    ...(input.state.thread.inboxStatus == null
+      ? {}
+      : { inboxStatus: input.state.thread.inboxStatus }),
     deletedAt: input.state.thread.deletedAt,
   };
 }
@@ -9405,6 +9446,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 LIMIT 1
               ) AS pending_request_payload_json,
               (
+                SELECT question.payload_json
+                FROM orchestration_v2_projection_runtime_requests request
+                JOIN orchestration_v2_projection_turn_items question
+                  ON question.node_id = request.node_id
+                  AND question.type = 'user_input_request'
+                  AND json_extract(question.payload_json, '$.requestId') = request.runtime_request_id
+                WHERE request.thread_id = t.thread_id
+                  AND request.status = 'pending' AND request.kind = 'user_input'
+                ORDER BY request.created_at DESC, request.runtime_request_id DESC
+                LIMIT 1
+              ) AS pending_question_payload_json,
+              (
                 SELECT secret.payload_json
                 -- Keep runs outermost so completed history is never scanned for a pending secret.
                 FROM orchestration_v2_projection_runs r
@@ -9455,6 +9508,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 ORDER BY message.updated_at DESC, message.message_id DESC
                 LIMIT 1
               ) AS latest_user_authored_message_at,
+              CASE WHEN json_valid(t.payload_json)
+                AND json_array_length(t.payload_json, '$.inboxStatus.waitingFor') > 0
+              THEN (
+                SELECT answer.completed_at
+                FROM orchestration_v2_projection_messages message
+                LEFT JOIN orchestration_v2_projection_runs answer ON answer.run_id = message.run_id
+                WHERE message.thread_id = t.thread_id
+                  AND message.role = 'user'
+                  AND json_extract(message.payload_json, '$.createdBy') = 'user'
+                  AND NOT ${isIdleCompactionMessage("message")}
+                ORDER BY message.updated_at DESC, message.message_id DESC
+                LIMIT 1
+              ) END AS latest_user_authored_run_completed_at,
               EXISTS (
                 SELECT 1
                 FROM orchestration_v2_projection_plans plan
@@ -10132,6 +10198,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           row.pending_request_payload_json !== null
             ? pendingRuntimeRequestSummary(
                 yield* decodeRuntimeRequestPayload(row.pending_request_payload_json),
+                row.pending_question_payload_json === null
+                  ? null
+                  : yield* decodeTurnItemPayload(row.pending_question_payload_json),
               )
             : null;
         if (
@@ -10260,6 +10329,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               ? null
               : DateTime.makeUnsafe(row.latest_user_message_at),
           latestUserAuthoredMessageAt,
+          latestUserAuthoredRunCompletedAt:
+            row.latest_user_authored_run_completed_at === null
+              ? null
+              : DateTime.makeUnsafe(row.latest_user_authored_run_completed_at),
           hasActionableProposedPlan: row.has_actionable_proposed_plan === 1,
           pendingBackgroundTasks,
           providerInstanceHistory: providerInstanceHistoryForShell({

@@ -12,6 +12,7 @@ import {
   BotIcon,
   ChevronDownIcon,
   ClockIcon,
+  EyeIcon,
   FolderIcon,
   GitBranchIcon,
   GripVerticalIcon,
@@ -853,6 +854,7 @@ const ITEM_ICONS: Record<Exclude<SidebarRowItemId, "spacer">, typeof TypeIcon> =
   issues: IssueGlyph.issue,
   agents: CpuIcon,
   time: ClockIcon,
+  opened: EyeIcon,
 };
 
 function ItemFace(props: { token: SidebarRowToken }) {

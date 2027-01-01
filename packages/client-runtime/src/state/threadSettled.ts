@@ -78,6 +78,7 @@ export interface ThreadSnoozeShell extends QueuedThreadShell {
   readonly pendingUserInputAt?: string | null;
   readonly pendingSubagentRequest?: PendingSubagentRequest | null;
   readonly pendingGuestMessageCount?: number;
+  readonly inboxStatus?: EnvironmentThreadShell["inboxStatus"];
 }
 
 function pendingQuestionAt(shell: ThreadSnoozeShell): string | null {
@@ -86,6 +87,14 @@ function pendingQuestionAt(shell: ThreadSnoozeShell): string | null {
     shell.pendingUserInputAt ??
     (request?.kind === "user_input" ? DateTime.formatIso(request.createdAt) : null)
   );
+}
+
+/** The latest time the thread began to ask something: with a question prompt, or in what its agent records. */
+function latestAskAt(shell: ThreadSnoozeShell): string | null {
+  const questionAt = pendingQuestionAt(shell);
+  const askedAt = shell.inboxStatus?.askedAt ?? null;
+  if (questionAt === null || askedAt === null) return questionAt ?? askedAt;
+  return Date.parse(askedAt) > Date.parse(questionAt) ? askedAt : questionAt;
 }
 
 /**
@@ -104,6 +113,13 @@ export function threadRaisedHandWhileSnoozed(shell: ThreadSnoozeShell): boolean 
     (shell.snoozedAt == null ||
       questionAt == null ||
       !(Date.parse(questionAt) <= Date.parse(shell.snoozedAt)))
+  ) {
+    return true;
+  }
+  const askedAt = shell.inboxStatus?.askedAt;
+  if (
+    askedAt != null &&
+    (shell.snoozedAt == null || Date.parse(askedAt) > Date.parse(shell.snoozedAt))
   ) {
     return true;
   }
@@ -185,7 +201,7 @@ export function threadWokeAt(
   // than that visit's lastVisitedAt).
   if (threadRaisedHandWhileSnoozed(shell)) {
     const failedAt = failureEdgeAt(shell);
-    const questionAt = pendingQuestionAt(shell);
+    const questionAt = latestAskAt(shell);
     const freshFailure =
       failedAt != null &&
       (shell.snoozedAt == null || Date.parse(failedAt) > Date.parse(shell.snoozedAt));
