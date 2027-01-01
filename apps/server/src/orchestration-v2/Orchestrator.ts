@@ -11350,10 +11350,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const parentRun = parentProjection.runs.find(
       (candidate) => candidate.id === command.parentRunId,
     );
-    // A follow-up to a finished task there binds as one to a child here does.
+    // A follow-up can queue behind a task that is still running there.
     const followsUp = parentProjection.subagents.some(
       (task) =>
-        task.result !== null &&
         task.remoteChild?.environmentId === command.remoteChild.environmentId &&
         task.remoteChild.threadId === command.remoteChild.threadId,
     );
@@ -11547,7 +11546,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (task.result !== null) {
       // A Stop or cancel here that lost the race to the result still owes its stop.
       if (command.stoppedThere === undefined) {
-        return yield* emitRemoteStopOwed(events, command, task, task.remoteChild!);
+        yield* emitRemoteStopOwed(events, command, task, task.remoteChild!);
+        return;
       }
       const owesStop =
         task.status === "cancelled" ||
@@ -11644,6 +11644,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         } as OrchestrationV2TurnItem,
       });
     }
+    // The parent can finish outside the dispatch lock while the result is being planned.
+    return plan.parentRun?.id;
   });
 
   /**
@@ -17696,7 +17698,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* dispatchThreadLinkOriginAdopt(command, events);
         break;
       case "delegated_task.remote.complete":
-        yield* dispatchRemoteDelegatedTaskComplete(command, events);
+        updateDelegatedCompletionOnlyRunId = yield* dispatchRemoteDelegatedTaskComplete(
+          command,
+          events,
+        );
         break;
       case "delegated_task.remote.stop":
         yield* dispatchRemoteDelegatedTaskStop(command, events);

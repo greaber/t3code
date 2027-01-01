@@ -1763,6 +1763,8 @@ describe("orchestration v2 provider switching", () => {
     "legacy",
     "raw-error",
     "audio-too-long",
+    "audio-url-too-long",
+    "audio-unsupported",
     "other-error",
     "repaired-native",
     "background",
@@ -1775,10 +1777,25 @@ describe("orchestration v2 provider switching", () => {
         const generation = yield* Ref.make(0);
         const rejectedNativeThreads = yield* Ref.make<ReadonlySet<string>>(new Set());
         const pendingBackgroundWork = yield* Ref.make(false);
+        const audioError =
+          scenario === "audio-too-long"
+            ? "The audio input is too long. Please remove or replace the affected audio attachment and try again."
+            : scenario === "audio-url-too-long"
+              ? "Invalid 'input[6].content[2].audio_url': string too long. Expected a string with maximum length 52428800."
+              : scenario === "audio-unsupported"
+                ? "Audio input is not supported by this model."
+                : undefined;
+        const recording: ChatAttachment = {
+          type: "file",
+          id: "voice-note-12345678-1234-1234-1234-123456789abc",
+          name: "recording.wav",
+          mimeType: "audio/wav",
+          sizeBytes: scenario === "audio-url-too-long" ? 39_321_584 : 1200,
+        };
         const code =
           scenario === "audio-too-long"
             ? "badRequest"
-            : scenario === "raw-error"
+            : scenario === "raw-error" || audioError !== undefined
               ? "other"
               : scenario === "other-error"
                 ? "serverOverloaded"
@@ -1799,16 +1816,15 @@ describe("orchestration v2 provider switching", () => {
             failure: makeProviderFailure({
               code,
               message:
-                scenario === "audio-too-long"
-                  ? "The audio input is too long. Please remove or replace the affected audio attachment and try again."
-                  : scenario === "raw-error"
-                    ? JSON.stringify({
-                        error: {
-                          code: "invalid_encrypted_content",
-                          message: "Encrypted content could not be verified",
-                        },
-                      })
-                    : "Encrypted content could not be verified",
+                audioError ??
+                (scenario === "raw-error"
+                  ? JSON.stringify({
+                      error: {
+                        code: "invalid_encrypted_content",
+                        message: "Encrypted content could not be verified",
+                      },
+                    })
+                  : "Encrypted content could not be verified"),
               class: "provider_error",
             }),
             responseByRunOrdinal: { 1: "BASELINE_OK", 3: "RECOVERY_OK", 4: "FOLLOWUP_OK" },
@@ -1829,7 +1845,7 @@ describe("orchestration v2 provider switching", () => {
               createdBy: "user",
               creationSource: "web",
               text,
-              attachments: [],
+              attachments: ordinal === 2 && audioError !== undefined ? [recording] : [],
               modelSelection: CODEX_MODEL_SELECTION,
               dispatchMode: { type: "start_immediately" },
             });
@@ -1937,6 +1953,10 @@ describe("orchestration v2 provider switching", () => {
           const turns = yield* Ref.get(capturedTurns);
           assert.lengthOf(turns, 3);
           assert.equal(turns[2]!.text, "huh");
+          if (audioError !== undefined) {
+            assert.deepEqual(turns[1]!.attachments, [recording]);
+            assert.deepEqual(turns[2]!.attachments, []);
+          }
           assert.notEqual(turns[2]!.nativeThreadId, turns[1]!.nativeThreadId);
           assert.equal(turns[2]!.providerThreadId, turns[1]!.providerThreadId);
           const history = yield* encodeJson(yield* Ref.get(injectedHistory));

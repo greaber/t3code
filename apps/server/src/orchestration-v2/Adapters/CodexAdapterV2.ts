@@ -5282,6 +5282,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           Effect.orElseSucceed(() => 0),
         );
 
+        const audioBudget = 50 * 1024 * 1024;
+        // Codex caps each data URL including its prefix and base64 padding.
+        const wavBudget = Math.floor((audioBudget - "data:audio/wav;base64,".length) / 4) * 3;
+
         const toCodexInput = Effect.fn("CodexAdapterV2.toCodexInput")(function* (
           message: ProviderAdapter.ProviderAdapterV2TurnMessage,
           model: string,
@@ -5305,6 +5309,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }
           let sendAudio: boolean | undefined;
           let audioBytes = 0;
+          let oversizedAudio = false;
           for (const attachment of message.attachments) {
             if (isProviderNativeImageAttachment(attachment)) {
               inputItems.push(yield* resolveCodexAttachment(attachment));
@@ -5326,11 +5331,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (path === null) continue;
             const size = yield* wavBytes(path);
             if (size === 0) continue;
+            oversizedAudio ||= size > wavBudget;
             audioBytes += size;
             inputItems.push({ type: "localAudio", path });
           }
-          // Codex limits each local audio file to 50 MiB. Bound each request to that budget.
-          if (audioBytes > 50 * 1024 * 1024) {
+          if (oversizedAudio || audioBytes > audioBudget) {
             return inputItems.filter((item) => item.type !== "localAudio");
           }
           if (inputItems.length === 0) {

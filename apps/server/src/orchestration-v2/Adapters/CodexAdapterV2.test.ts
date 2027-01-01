@@ -3788,12 +3788,21 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     });
 
   it.effect.each([
-    { supportsAudioInput: true, secondWav: false, native: true },
-    { supportsAudioInput: true, secondWav: true, native: false },
-    { supportsAudioInput: undefined, secondWav: false, native: false },
+    // The last PCM16 WAV that fits a 50 MiB data URL and the first that exceeds it.
+    { supportsAudioInput: true, size: 39_321_582, secondSize: 0, native: 1 },
+    { supportsAudioInput: true, size: 39_321_584, secondSize: 0, native: 0 },
+    { supportsAudioInput: true, size: 39_321_584, secondSize: 46, native: 0 },
+    { supportsAudioInput: true, size: 25 * 1024 * 1024, secondSize: 25 * 1024 * 1024, native: 2 },
+    {
+      supportsAudioInput: true,
+      size: 25 * 1024 * 1024,
+      secondSize: 25 * 1024 * 1024 + 2,
+      native: 0,
+    },
+    { supportsAudioInput: undefined, size: 46, secondSize: 0, native: 0 },
   ])(
-    "sends native WAV input ($native) with audio support $supportsAudioInput and second WAV $secondWav",
-    ({ supportsAudioInput, secondWav, native }) =>
+    "sends $native native WAV inputs for $size and $secondSize bytes with audio support $supportsAudioInput",
+    ({ supportsAudioInput, size, secondSize, native }) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const attachmentsDir = yield* fs.makeTempDirectoryScoped();
@@ -3802,18 +3811,18 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           id: "voice",
           name: "note.WAV",
           mimeType: "application/octet-stream",
-          sizeBytes: 50 * 1024 * 1024,
+          sizeBytes: size,
         } as const;
         const file = {
           ...wav,
           id: "other",
           name: "other.wav",
           mimeType: "audio/wav",
-          sizeBytes: 46,
+          sizeBytes: secondSize || 46,
         };
         const path = resolveAttachmentPath({ attachmentsDir, attachment: wav })!;
         const other = resolveAttachmentPath({ attachmentsDir, attachment: file })!;
-        // Mono 16-bit PCM. Extend the file with silence without allocating 50 MiB.
+        // Mono 16-bit PCM. Extend the file with silence without allocating its contents.
         const header = Buffer.from(
           "524946460000000057415645666d74201000000001000100803e0000007d0000020010006461746100000000",
           "hex",
@@ -3824,7 +3833,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ] as const) {
           header.writeUInt32LE(size - 8, 4);
           header.writeUInt32LE(size - 44, 40);
-          if (target === other && !secondWav) header.write("WEBP", 8);
+          if (target === other && !secondSize) header.write("WEBP", 8);
           yield* fs.writeFile(target, header);
           yield* fs.truncate(target, size);
         }
@@ -3835,7 +3844,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               nativeThreadId: "wav-thread",
               nativeTurnId: "wav-turn",
               prompt: `[Attached file "note.WAV" is saved at: ${path}]\n\n[Attached file "other.wav" is saved at: ${other}]`,
-              attachments: native ? [{ type: "localAudio", path }] : [],
+              attachments: [path, other]
+                .slice(0, native)
+                .map((path) => ({ type: "localAudio" as const, path })),
             }),
           }),
           undefined,
