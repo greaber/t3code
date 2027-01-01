@@ -151,6 +151,9 @@ class ThreadStopsTest {
         assertEquals("overdue after it was read", listOf("root"), run(0L to running, 1_000L to read, 53_000L to read, 58_000L to read))
         assertEquals("overdue after a restart", listOf("root"), run(9_000L to woken, 53_000L to woken, 58_000L to woken))
         assertEquals("overdue before a restart", emptyList<String>(), run(53_000L to woken, 58_000L to woken))
+        val twice = done(1_000).says(InboxStatus(waitingFor = wait.waitingFor + InboxStatus.Wait("a review", 70_000)))
+        assertEquals("each wait that runs out", listOf("root", "root"),
+            run(0L to running, 1_000L to twice, 53_000L to twice, 58_000L to twice, 70_000L to twice, 75_000L to twice))
         val busy = woken.copy(sidebar = woken.sidebar.copy(sidebarStatus = "idle"))
         assertEquals("overdue while subagents work", listOf("root"), run(0L to running, 1_000L to busy, 53_000L to busy, 58_000L to busy))
         val suggested = woken.copy(sidebar = woken.sidebar.copy(suggestionJson =
@@ -197,6 +200,9 @@ class ThreadStopsTest {
         assertEquals("Thread failed · Review the error", reason(done(1).says(asks).let {
             it.copy(status = "failed", sidebar = it.sidebar.copy(sidebarStatus = "failed"))
         }))
+        fun planned(completedAt: Long) = reason(done(completedAt).says(wait).copy(interactionMode = "plan", hasActionablePlan = true))
+        assertEquals("Plan ready for review", planned(55_000))
+        assertEquals("the plan is old news", "Overdue: the import fix", planned(1))
     }
 
     @Test fun skipsStopsWithOutstandingInputHeldWorkOrDeliberateQuiet() {

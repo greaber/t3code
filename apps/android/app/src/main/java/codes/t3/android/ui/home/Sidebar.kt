@@ -80,7 +80,7 @@ internal data class SidebarRow(
     val facts: List<ThreadFact> = emptyList(),
     /** Its run ended, but it waits for what its agent reported and has nothing for the user yet. */
     val waiting: Boolean = false,
-    /** When the first reported wait ran out, if the card says so. */
+    /** When a reported wait last ran out, if the card says so. */
     val overdueAt: Long? = null,
 ) {
     val needsAttention get() = thread.needsAttention(nested)
@@ -261,7 +261,7 @@ internal class SidebarOrder {
             )
             SidebarRow(t, shelf, time, related, remoteWorking, moved || key in nested, childRequest, moved, suggestion, facts,
                 waiting = working && !active && waits.isNotEmpty() && suggestion == null,
-                overdueAt = overdueAt.takeUnless { active })
+                overdueAt = waits.filter { it.until <= now }.maxOfOrNull { it.until }.takeUnless { active })
         }
         val ordered = rows.sortedWith(compareBy<SidebarRow> { it.shelf }
             .thenBy(nullsLast()) { if (it.shelf == Shelf.Pinned) it.thread.sidebar.pinOrderKey else null }
