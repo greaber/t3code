@@ -185,6 +185,16 @@ it.effect("a snooze hides the asks it was set on, not one that joins them later"
       yield* TestClock.adjust("1 hour");
       yield* set({ asks: ["Which order?", "And when?", "And where?"] });
       assert.equal((yield* shell).inboxStatus?.askedAt, "1970-01-01T02:00:00.000Z");
+      // Nor does one that ran out hide them.
+      yield* threads.dispatch({
+        type: "thread.snooze",
+        commandId: CommandId.make("snooze-again"),
+        threadId,
+        snoozedUntil: "1970-01-01T04:00:00.000Z",
+      });
+      yield* TestClock.adjust("2 hours");
+      yield* set({ asks: ["Which order?", "And why?"] });
+      assert.equal((yield* shell).inboxStatus?.askedAt, "1970-01-01T02:00:00.000Z");
     }),
   ),
 );

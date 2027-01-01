@@ -176,6 +176,16 @@ describe("where a reported status puts a thread", () => {
       }),
       false,
     ],
+    [
+      "waits, with an unread answer and a wake under way",
+      shell(wait(LATER), { ...unreadAnswer, ...woken }),
+      false,
+    ],
+    [
+      "waits, with an unread answer and subagents at work",
+      shell(wait(LATER), { ...unreadAnswer, ...work }),
+      false,
+    ],
     ["waits, with unread news that answers nobody", shell(wait(LATER), unread), true],
     ["waits while its subagents work", shell(wait(LATER), work), true],
     ["waits too long while its subagents work", shell(wait(EARLIER), work), false],

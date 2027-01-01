@@ -13,6 +13,8 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Result from "effect/Result";
 
+import { reopenSettledThread } from "./reopenSettledThread.ts";
+
 export type GuestShareCommand = Extract<
   OrchestrationV2ServerCommand,
   {
@@ -172,14 +174,7 @@ export function decideGuestShareCommand(input: {
       };
       // A request needs the owner, so a settled thread comes back as a new message brings it.
       return thread.settledOverride === "settled"
-        ? Result.succeed({
-            ...thread,
-            guestShare,
-            settledOverride: null,
-            settledAt: null,
-            unsettledAt: now,
-            updatedAt: now,
-          })
+        ? Result.succeed({ ...reopenSettledThread(thread, now), guestShare })
         : withShare(guestShare);
     }
     case "thread.guest-message.dismiss": {

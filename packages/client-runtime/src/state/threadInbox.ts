@@ -39,15 +39,16 @@ const isOverdue = (thread: Pick<EnvironmentThreadShell, "inboxStatus">, nowMs: n
   (overdueAt(thread.inboxStatus) ?? Infinity) <= nowMs;
 
 /** Waits T3 Code can't see keep a thread in Working only while it has nothing for the user. */
-function onlyWaits(thread: WorkingThreadInput): boolean {
-  if (!thread.inboxStatus?.waitingFor.length || thread.latestRun?.status !== "completed") {
-    return false;
-  }
-  if (wantsDecision(thread)) return false;
-  // An answer stays in the inbox until the user has read it, whatever woke the thread since.
+const onlyWaits = (thread: WorkingThreadInput) =>
+  (thread.inboxStatus?.waitingFor.length ?? 0) > 0 &&
+  thread.latestRun?.status === "completed" &&
+  !wantsDecision(thread);
+
+/** A waiting thread answered the user, who hasn't read it. Its server says when only while it waits. */
+function hasUnreadAnswer(thread: WorkingThreadInput): boolean {
   const answeredAt = toSortableTimestamp(thread.latestUserAuthoredRunCompletedAt ?? undefined);
   const visitedAt = toSortableTimestamp(thread.lastVisitedAt ?? undefined);
-  return answeredAt === null || visitedAt === null || answeredAt <= visitedAt;
+  return answeredAt !== null && visitedAt !== null && answeredAt > visitedAt;
 }
 
 /** Whether the thread has nothing for the user and carries on by itself. */
@@ -62,6 +63,7 @@ export function isThreadWorking(thread: WorkingThreadInput, nowMs = clockMs()): 
     // on another machine is not this thread answering.
     const answering = threadRuntimeIsActive(thread.runtime) && runAnswersUser(thread);
     if (status.followUps.length > 0 && !answering) return false;
+    if (hasUnreadAnswer(thread)) return false;
   }
   if (thread.remoteWorking) return true;
   if (!active && isOverdue(thread, nowMs)) return false;

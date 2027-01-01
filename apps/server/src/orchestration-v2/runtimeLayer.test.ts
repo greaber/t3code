@@ -9980,6 +9980,12 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.settledAt);
 
       yield* orchestrator.dispatch({
+        type: "thread.inbox-status.set",
+        commandId: CommandId.make("settle-automatic-ask"),
+        threadId,
+        status: { asks: ["Which order?"], waitingFor: [], followUps: ["Tidy up"] },
+      });
+      yield* orchestrator.dispatch({
         type: "thread.settle",
         commandId: CommandId.make("settle-automatic-settle"),
         threadId,
@@ -10004,6 +10010,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       );
       assert.isNull(resumed.thread.settledOverride);
       assert.isNull(resumed.thread.settledAt);
+      assert.deepInclude(resumed.thread.inboxStatus, { asks: [], followUps: ["Tidy up"] });
       yield* queueMessage("settle-automatic-user-queued", "user");
       yield* holdQueueAfterRestart("settle-automatic-restart-2");
       const error = yield* orchestrator

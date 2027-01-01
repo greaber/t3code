@@ -210,12 +210,11 @@ internal class SidebarOrder {
             // An answer stays in the inbox until the user has read it, whatever woke the thread since.
             val unreadAnswer = t.lastVisitedAt != null && (info.answeredAt ?: 0L) > t.lastVisitedAt
             val overdueAt = waits.minOfOrNull { it.until }?.takeIf { it <= now }
-            val working = !waitingForInput && !t.asks && !offers && when {
+            val working = !waitingForInput && !t.asks && !offers && !unreadAnswer && when {
                 active -> true
                 overdueAt != null -> false
                 t.runtime == "idle" -> !plan
-                else -> t.runtime == "completed" && waits.isNotEmpty() &&
-                    !plan && info.hasGuestRequest != true && !unreadAnswer
+                else -> t.runtime == "completed" && waits.isNotEmpty() && !plan && info.hasGuestRequest != true
             }
             val prev = states[key]
             // Don't bounce into Active between a run and its immediate continuation.

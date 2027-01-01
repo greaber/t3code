@@ -141,6 +141,9 @@ class ThreadFactsTest {
         assertEquals("a plan", Shelf.Active, shelf(info { this }.copy(interactionMode = "plan", hasActionablePlan = true)))
         val answered = info { copy(answeredAt = 180) }
         assertEquals("an answer not read yet, and a wake since", Shelf.Active, shelf(answered))
+        assertEquals("and a wake under way", Shelf.Active, shelf(answered.copy(status = "running")))
+        assertEquals("and subagents at work", Shelf.Active,
+            shelf(answered.copy(sidebar = answered.sidebar.copy(sidebarStatus = "idle"))))
         assertEquals(Shelf.Working, shelf(answered.copy(lastVisitedAt = 200)))
         assertEquals("a new ask ends a snooze", Shelf.NeedsYou, shelf(row.copy(sidebar = SidebarInfo(
             inboxStatus = InboxStatus(asks = listOf("Which one?"), askedAt = 950), snoozedAt = 900, snoozedUntil = 2_000))))

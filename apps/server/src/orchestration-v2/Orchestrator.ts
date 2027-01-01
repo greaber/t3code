@@ -192,6 +192,7 @@ import {
   decideGuestShareCommand,
   type GuestShareCommand,
 } from "./GuestShareDecider.ts";
+import { inboxStatusWithoutAsks, reopenSettledThread } from "./reopenSettledThread.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
@@ -963,13 +964,6 @@ type InboxStatus = OrchestrationV2AppThread["inboxStatus"];
 export const inboxStatusHoldsThread = (status: InboxStatus): boolean =>
   status != null && status.asks.length + status.waitingFor.length > 0;
 
-function inboxStatusWithoutAsks(status: InboxStatus): InboxStatus {
-  if (status == null || status.asks.length === 0) return status;
-  return status.waitingFor.length + status.followUps.length === 0
-    ? null
-    : { ...status, asks: [], askedAt: null };
-}
-
 /**
  * Asks keep the age of the oldest, so the longest wait comes first in Needs you. A snooze hides the
  * asks it was set on, so one that joins them later counts from now and ends the snooze.
@@ -982,10 +976,12 @@ function inboxAskedAt(
   if (asks.length === 0) return null;
   const previous = thread.inboxStatus;
   if (previous?.askedAt == null) return DateTime.formatIso(now);
-  const snoozed =
+  const hidden =
+    thread.snoozedUntil != null &&
     thread.snoozedAt != null &&
+    DateTime.isGreaterThan(thread.snoozedUntil, now) &&
     Date.parse(previous.askedAt) <= DateTime.toEpochMillis(thread.snoozedAt);
-  return snoozed && asks.some((ask) => !previous.asks.includes(ask))
+  return hidden && asks.some((ask) => !previous.asks.includes(ask))
     ? DateTime.formatIso(now)
     : previous.askedAt;
 }
@@ -3614,13 +3610,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   threadId,
                   providerInstanceId: queuedRun.providerInstanceId,
                   occurredAt: now,
-                  payload: {
-                    ...selectedThread,
-                    settledOverride: null,
-                    settledAt: null,
-                    unsettledAt: now,
-                    updatedAt: now,
-                  },
+                  payload: reopenSettledThread(selectedThread, now),
                 },
               ]
             : []),
@@ -8124,20 +8114,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     if (projection.thread.settledOverride !== null) {
       const now = yield* DateTime.now;
-      const thread: OrchestrationV2AppThread = {
-        ...projection.thread,
-        settledOverride: null,
-        settledAt: null,
-        unsettledAt:
-          projection.thread.settledOverride === "active"
-            ? (projection.thread.unsettledAt ?? null)
-            : now,
-        // Settling answered the asks, so a wake must not repeat them. Undo still brings them back.
-        ...(projection.thread.settledOverride === "settled"
-          ? { inboxStatus: inboxStatusWithoutAsks(projection.thread.inboxStatus) }
-          : {}),
-        updatedAt: now,
-      };
+      const thread: OrchestrationV2AppThread =
+        projection.thread.settledOverride === "settled"
+          ? reopenSettledThread(projection.thread, now)
+          : {
+              ...projection.thread,
+              settledOverride: null,
+              settledAt: null,
+              unsettledAt: projection.thread.unsettledAt ?? null,
+              updatedAt: now,
+            };
       const event = yield* emit(
         events,
         command,
