@@ -1,3 +1,4 @@
+/// <reference lib="dom" />
 import { expect } from "e2e";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
@@ -8,7 +9,7 @@ import { makeState, rpcClient, runPromise, test, WEB } from "./t3.ts";
 test(
   "A thread with a suggestion can be dragged from Needs you into another composer",
   WEB,
-  async ({ t3, app, screen }) => {
+  async ({ t3, app, browser, screen }) => {
     const project = await t3.project("demo", {
       "suggestion.json": JSON.stringify({
         headline: "Try the nearby helper?",
@@ -47,5 +48,20 @@ test(
     await row.dragTo(composer);
     await app.screenshot("after-drop");
     await expect(composer.getByLabel("Thread, Investigate streaming")).toBeVisible();
+
+    // A context drop must not restore its scroll position on the next change of layout.
+    await browser.setViewport({ width: 1280, height: 300 });
+    const scrollTop = (toEnd = false) =>
+      browser.evaluate((toEnd) => {
+        const viewport = document
+          .querySelector('[data-sidebar-row="shelf:settled"]')!
+          .closest('[data-slot="scroll-area-viewport"]')!;
+        if (toEnd) viewport.scrollTop = viewport.scrollHeight;
+        return viewport.scrollTop;
+      }, toEnd);
+    const before = await scrollTop(true);
+    expect(before).toBeGreaterThan(0);
+    await screen.getByTestId("sidebar-settled-shelf-toggle").tap();
+    expect(await scrollTop()).toBe(before);
   },
 );

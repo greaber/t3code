@@ -1844,11 +1844,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     dragState?.activeSection === "working";
   const dragTargetSection = isContextDrag ? null : (dragState?.targetSection ?? null);
   const finishThreadDrag = (started: boolean) => {
+    const contextOnly = contextDragRef.current?.contextOnly;
     dragSensorRef.current = null;
     contextDragRef.current = null;
     dragScrollRef.current = null;
     endThreadContextDrag();
-    if (started) {
+    if (started && !contextOnly) {
       listMotionRef.current?.release();
       setDragState(null);
     }
