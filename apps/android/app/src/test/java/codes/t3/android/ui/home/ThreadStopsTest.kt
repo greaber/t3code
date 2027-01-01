@@ -2,6 +2,7 @@ package codes.t3.android.ui.home
 
 import codes.t3.android.data.SidebarInfo
 import codes.t3.android.data.ThreadListRow
+import codes.t3.android.protocol.InboxStatus
 import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.sync.MirrorRoutes
 import kotlinx.serialization.json.Json
@@ -130,6 +131,49 @@ class ThreadStopsTest {
         assertTrue(delivered.isEmpty())
         see(20_000, parent, returned)
         assertEquals(listOf("root"), delivered)
+    }
+
+    private fun ThreadListRow.says(status: InboxStatus) = copy(sidebar = sidebar.copy(inboxStatus = status))
+    private val wait = InboxStatus(waitingFor = listOf(InboxStatus.Wait("the import fix", 50_000)))
+
+    @Test fun aWaitingThreadStaysQuietUntilItHasSomethingForTheUser() {
+        fun run(vararg steps: Pair<Long, ThreadListRow>): List<String> {
+            val (order, alerts) = SidebarOrder() to ThreadStops()
+            val seen = mutableListOf<String>()
+            for ((now, t) in steps) alerts.observe(order.arrange(listOf(t), routes, routes.activeIds, now), now) { seen.add(it.threadId) }
+            return seen
+        }
+        val woken = done(1_000).says(wait)
+        assertEquals(emptyList<String>(), run(0L to running, 1_000L to woken, 20_000L to woken))
+        assertEquals("pinned", emptyList<String>(), run(0L to running, 1_000L to woken.copy(pinnedAt = 1), 20_000L to woken.copy(pinnedAt = 1)))
+        assertEquals("overdue", listOf("root"), run(0L to running, 1_000L to woken, 53_000L to woken, 58_000L to woken))
+        val answered = woken.copy(lastVisitedAt = 500, sidebar = woken.sidebar.copy(answeredAt = 1_000))
+        assertEquals("an answer", listOf("root"), run(0L to running, 1_000L to answered, 9_000L to answered))
+        val offer = woken.says(wait.copy(followUps = listOf("clearer errors")))
+        assertEquals("a follow-up", listOf("root"), run(0L to running, 1_000L to offer, 9_000L to offer))
+    }
+
+    @Test fun onlyANewAskAlertsDuringASnooze() {
+        fun asked(at: Long) = done(1_000).let {
+            it.copy(sidebar = it.sidebar.copy(snoozedAt = 500, snoozedUntil = 90_000,
+                inboxStatus = InboxStatus(asks = listOf("Which order?"), askedAt = at)))
+        }
+        see(0, running, running.copy(threadId = "old"))
+        for (now in listOf(1_000L, 9_000L)) see(now, asked(900), asked(400).copy(threadId = "old"))
+        assertEquals(listOf("root"), delivered)
+    }
+
+    @Test fun theAlertSaysWhatTheCardSays() {
+        fun reason(thread: ThreadListRow) = order.arrange(listOf(thread), routes, routes.activeIds, 60_000).rows.single().stopReason()
+        val asks = InboxStatus(asks = listOf("Which order?", "And when?"), followUps = listOf("clearer errors"), askedAt = 1)
+        assertEquals("Which order?\nAnd when?\nFollow-up: clearer errors", reason(done(1).says(asks)))
+        assertEquals("Overdue: the import fix", reason(done(1).says(wait)))
+        assertEquals("Ready to settle", reason(done(1).says(InboxStatus())))
+        assertEquals("its agent said nothing", "Ready for review · Settle or follow up", reason(done(1)))
+        assertEquals("Ready for review", reason(done(1).says(asks).copy(settledOverride = "settled", settledAt = 1)))
+        assertEquals("Thread failed · Review the error", reason(done(1).says(asks).let {
+            it.copy(status = "failed", sidebar = it.sidebar.copy(sidebarStatus = "failed"))
+        }))
     }
 
     @Test fun skipsStopsWithOutstandingInputHeldWorkOrDeliberateQuiet() {

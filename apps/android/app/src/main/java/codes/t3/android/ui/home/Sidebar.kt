@@ -78,6 +78,8 @@ internal data class SidebarRow(
     val moved: Boolean = false,
     val suggestion: ThreadSuggestion? = null,
     val facts: List<ThreadFact> = emptyList(),
+    /** Its run ended, but it waits for what its agent reported and has nothing for the user yet. */
+    val waiting: Boolean = false,
 ) {
     val needsAttention get() = thread.needsAttention(nested)
     val asks get() = shelf == Shelf.NeedsYou && thread.asks
@@ -255,7 +257,8 @@ internal class SidebarOrder {
             val related = children[key].orEmpty().sortedWith(
                 compareByDescending<ThreadListRow> { it.needsAttention() }.thenByDescending { it.createdAt },
             )
-            SidebarRow(t, shelf, time, related, remoteWorking, moved || key in nested, childRequest, moved, suggestion, facts)
+            SidebarRow(t, shelf, time, related, remoteWorking, moved || key in nested, childRequest, moved, suggestion, facts,
+                waiting = working && !active && waits.isNotEmpty())
         }
         val ordered = rows.sortedWith(compareBy<SidebarRow> { it.shelf }
             .thenBy(nullsLast()) { if (it.shelf == Shelf.Pinned) it.thread.sidebar.pinOrderKey else null }

@@ -111,7 +111,7 @@ class T3Notifier(private val context: Context) {
         val builder = NotificationCompat.Builder(context, CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(title)
-            .setContentText(reason)
+            .setContentText(reason.substringBefore('\n'))
             .setStyle(NotificationCompat.BigTextStyle().bigText(
                 listOf(title, contextLabel, reason).filter(String::isNotBlank).joinToString("\n")
             ))

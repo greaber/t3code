@@ -20,11 +20,22 @@ private fun SidebarRow.stopSilenced(end: Long): Boolean {
     // Auto-settlement on merge uses the last activity time, even for an unread result.
     val acknowledged = (thread.lastVisitedAt ?: 0L) >= end ||
         thread.settledOverride == "settled" && thread.settledAt != end
+    val snoozedAt = info.snoozedAt ?: 0L
+    // A new ask ends the snooze, so its run is news.
     val snoozed = shelf == Shelf.Snoozed || info.snoozedUntil != null &&
-        end < info.snoozedUntil && end >= (info.snoozedAt ?: 0L)
+        end < info.snoozedUntil && end >= snoozedAt && (info.inboxStatus?.askedAt ?: 0L) <= snoozedAt
     return nested || shelf == Shelf.Archived || acknowledged || snoozed ||
         thread.hasPendingRequest && thread.pendingRequestKind != "auth_refresh" ||
         childRequest || info.hasGuestRequest == true
+}
+
+/** Says what the thread's card says, one line each. Android shows the first until the user expands it. */
+internal fun SidebarRow.stopReason() = when {
+    thread.runtime == "failed" -> "Thread failed · Review the error"
+    thread.planReady -> "Plan ready for review"
+    facts.isNotEmpty() -> facts.joinToString("\n") { it.text }
+    shelf == Shelf.Settled -> "Ready for review"
+    else -> "Ready for review · Settle or follow up"
 }
 
 internal class ThreadStops {
@@ -49,7 +60,7 @@ internal class ThreadStops {
                 continue
             }
             val silent = row.stopSilenced(end)
-            val held = row.remoteWorking || info.quietStop == true ||
+            val held = row.remoteWorking || row.waiting || info.quietStop == true ||
                 t.runtime != "completed" && t.runtime != "failed"
             if (previous == null || silent || end <= previous.handled || held) {
                 val handled = previous?.handled ?: 0L
@@ -90,16 +101,10 @@ internal suspend fun watchThreadStops(sync: T3SyncManager, sidebar: StateFlow<Si
                 val context = sync.db.threadContext(env, thread.projectId)
                 val latest = sidebar.value.rows.find { it.thread.key == thread.key } ?: continue
                 if (env !in sync.currentLists.value || sync.isFocused(env, thread.threadId) ||
-                    latest.remoteWorking || latest.stopSilenced(end) || latest.thread.sidebar.quietStop == true ||
+                    latest.remoteWorking || latest.waiting || latest.stopSilenced(end) || latest.thread.sidebar.quietStop == true ||
                     latest.thread.sidebar.completedAt != end || latest.thread.runtime != thread.runtime
                 ) continue
-                val reason = when {
-                    thread.runtime == "failed" -> "Thread failed · Review the error"
-                    thread.planReady -> "Plan ready for review"
-                    latest.shelf == Shelf.Settled -> "Ready for review"
-                    else -> "Ready for review · Settle or follow up"
-                }
-                sync.notifier.notifyThreadUpdate(env, thread.threadId, latest.thread.title, reason, context)
+                sync.notifier.notifyThreadUpdate(env, thread.threadId, latest.thread.title, latest.stopReason(), context)
             }
         }
     }
