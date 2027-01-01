@@ -622,6 +622,7 @@ object T3ProtocolParser {
             snoozedAt = time("snoozedAt"),
             snoozedUntil = time("snoozedUntil"),
             questionAt = parseIsoToEpochMsOrNull(pending?.string("createdAt")),
+            questions = pending?.lines("questions"),
             parentEnvironmentId = parent?.string("environmentId"),
             parentThreadId = if (child) lineage?.string("parentThreadId") else parent?.string("threadId"),
             continuedEnvironmentId = moved?.string("environmentId"),
@@ -656,16 +657,17 @@ object T3ProtocolParser {
         )
     }
 
+    private fun text(value: JsonElement?) = (value as? JsonPrimitive)?.contentOrNull
+    private fun JsonObject.lines(key: String) = (get(key) as? JsonArray)?.mapNotNull(::text)
+
     private fun parseInboxStatus(status: JsonObject): InboxStatus? {
-        fun text(value: JsonElement?) = (value as? JsonPrimitive)?.contentOrNull
-        fun lines(key: String) = (status[key] as? JsonArray)?.mapNotNull(::text)
         return InboxStatus(
-            asks = lines("asks") ?: return null,
+            asks = status.lines("asks") ?: return null,
             waitingFor = (status["waitingFor"] as? JsonArray ?: return null).mapNotNull { row ->
                 val wait = row as? JsonObject
                 InboxStatus.Wait(text(wait?.get("what")) ?: return@mapNotNull null, parseIsoToEpochMs(text(wait?.get("until"))))
             },
-            followUps = lines("followUps") ?: return null,
+            followUps = status.lines("followUps") ?: return null,
             askedAt = parseIsoToEpochMsOrNull(text(status["askedAt"])),
         )
     }

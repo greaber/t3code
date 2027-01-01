@@ -50,6 +50,15 @@ class ThreadFactsTest {
             lines(row.copy(status = "running").says(report)))
     }
 
+    @Test fun aPendingQuestionShowsItsLinesBeforeTheRecordedAsks() {
+        val asked = row.says(report.copy(waitingFor = emptyList(), followUps = emptyList()))
+        val question = asked.copy(hasPendingRequest = true, pendingRequestKind = "user_input",
+            sidebar = asked.sidebar.copy(questions = listOf("Which region?", "Keep the old data?"), questionAt = 800))
+        val card = arrange(question).rows.single()
+        assertEquals(listOf("Which region?", "Keep the old data?", "Which problems first?").map { ThreadFact(Kind.Ask, it) }, card.facts)
+        assertEquals("the question's own time places it", 800L, card.timestamp)
+    }
+
     @Test fun workT3CodeSeesIsCountedOrNamedEvenWithoutAReport() {
         fun held(agents: Int = 0, pullRequests: Int = 0, vararg tasks: String) =
             lines(row.says(null, HeldWork(agents, pullRequests, tasks.toList())))

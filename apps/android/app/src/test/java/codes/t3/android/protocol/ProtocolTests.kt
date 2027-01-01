@@ -1,6 +1,8 @@
 package codes.t3.android.protocol
 
+import codes.t3.android.data.ThreadEntity
 import codes.t3.android.sync.toEntity
+import codes.t3.android.sync.withBadge
 
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -448,6 +450,24 @@ class ProtocolTests {
             assertEquals(none, null, parsed(none))
         }
         assertEquals(null, T3ProtocolParser.parseThreadShell(json.parseToJsonElement("""{"id":"t"}""").jsonObject)!!.sidebar.inboxStatus)
+    }
+
+    @Test fun questionLinesFollowTheirRequest() {
+        fun asked(request: String) = T3ProtocolParser.parseThreadShell(
+            json.parseToJsonElement("""{"id":"t","pendingRuntimeRequest":$request}""").jsonObject,
+        )!!
+        val shell = asked("""{"id":"r","kind":"user_input","questions":["Which region?","Keep it?"]}""")
+        assertEquals(listOf("Which region?", "Keep it?"), shell.sidebar.questions)
+        assertEquals("an older server", null, asked("""{"id":"r","kind":"user_input"}""").sidebar.questions)
+        assertEquals(null, asked("null").sidebar.questions)
+        val row = ThreadEntity(
+            "env", "t", "p", "Title", "waiting", null, null, "", "", null, "auto", "default", null, null, null,
+            shell.hasPendingRequest, shell.pendingRequestKind, shell.pendingRequestId, false, null, null, null, null,
+            null, null, null, updatedAt = 1, createdAt = 1, lastVisitedAt = null, sidebar = shell.sidebar,
+        )
+        assertEquals(row, row.withBadge("r", "user_input"))
+        assertEquals("answered on this phone", null, row.withBadge(null, null).sidebar.questions)
+        assertEquals("another request came first", null, row.withBadge("other", "user_input").sidebar.questions)
     }
 
     @Test fun heldWorkCountsOnlyWhatTheAgentWaitsFor() {

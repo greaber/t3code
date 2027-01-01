@@ -119,6 +119,8 @@ data class SidebarInfo(
     val snoozedAt: Long? = null,
     val snoozedUntil: Long? = null,
     val questionAt: Long? = null,
+    /** What the pending question request asks; null when the server doesn't say. */
+    @field:TypeConverters(InboxConverters::class) val questions: List<String>? = null,
     val parentEnvironmentId: String? = null,
     val parentThreadId: String? = null,
     val continuedEnvironmentId: String? = null,

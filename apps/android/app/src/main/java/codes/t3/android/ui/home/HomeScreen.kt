@@ -642,7 +642,8 @@ internal fun ThreadRowCard(
     val status = when {
         row.shelf == Shelf.Offline -> "Offline"
         row.needsAttention && thread.hasPendingRequest -> when (thread.pendingRequestKind) {
-            "user_input", "user_only" -> "Needs input"
+            // The card already shows each question.
+            "user_input", "user_only" -> if (row.facts.isEmpty() || thread.sidebar.questions.isNullOrEmpty()) "Needs input" else null
             else -> "Approval needed"
         }
         row.childRequest -> "Child needs input"
@@ -802,7 +803,12 @@ internal fun ThreadRowCard(
             val opened = thread.sidebar.lastOpenedAt?.takeIf { row.shelf <= Shelf.Working }?.let { openedLabel(it, now) }
             if (opened != null || thread.linkedPrNumber != null || row.children.isNotEmpty()) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    opened?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = T3Colors.Muted) }
+                    if (opened != null) Text(
+                        text = opened,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = T3Colors.Muted,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
                     thread.linkedPrNumber?.let {
                         Text("PR #$it", style = MaterialTheme.typography.labelSmall, color = T3Colors.Info)
                     }

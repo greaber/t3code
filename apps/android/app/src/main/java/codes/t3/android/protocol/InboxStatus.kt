@@ -26,4 +26,6 @@ class InboxConverters {
     @TypeConverter fun decode(value: String): InboxStatus = Json.decodeFromString(value)
     @TypeConverter fun encodeHeld(value: HeldWork): String = Json.encodeToString(value)
     @TypeConverter fun decodeHeld(value: String): HeldWork = Json.decodeFromString(value)
+    @TypeConverter fun encodeLines(value: List<String>): String = Json.encodeToString(value)
+    @TypeConverter fun decodeLines(value: String): List<String> = Json.decodeFromString(value)
 }
