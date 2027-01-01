@@ -134,7 +134,7 @@ This API replay measures routing and recovery decisions. Screenshots return prod
 
 ## Inbox status cases
 
-`cases/inbox-status.ndjson` checks that a thread's row says what its final reply says: what the agent asks, what it waits for, its follow-ups, or that nothing is left. Each bad case comes from a thread whose row hid something its user needed. The guards keep a later update from dropping an open ask or wait, and keep the row from repeating subagents it already shows.
+`cases/inbox-status.ndjson` checks that a thread's row says what its final reply says: what the agent asks, what it waits for, its follow-ups, or that nothing is left. Each bad case comes from a thread whose row hid something its user needed. The guards keep a later update from dropping an open ask or wait, and keep the row from repeating subagents it already shows. The follow-up cases check that one the user answered leaves the row before the work starts, and that a message about something else doesn't clear it.
 
 `endsTurnAfter` sets recording the row aside, since that is how a turn ends.
 
