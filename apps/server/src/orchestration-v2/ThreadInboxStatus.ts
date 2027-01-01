@@ -19,7 +19,7 @@ const MAX_LINES = 5;
 export const ThreadInboxStatusInput = Schema.Struct({
   asks: Schema.Array(Line).check(Schema.isMaxLength(MAX_LINES)).annotate({
     description:
-      "What you need from the user: a question, a decision, or something only they can do. One each, clear without opening the thread. Leave out what an open question prompt, secret card or approval already asks. Their next message clears these.",
+      "What is stuck until the user answers, decides or acts. One each, clear without opening the thread. Leave out what an open question prompt, secret card or approval already asks. Their next message clears these.",
   }),
   waitingFor: Schema.Array(
     Schema.Struct({
@@ -27,18 +27,18 @@ export const ThreadInboxStatusInput = Schema.Struct({
         description: 'Completes "Waiting for: …", such as "the import fix from Billing cleanup".',
       }),
       hours: Schema.Finite.check(Schema.isBetween({ minimum: 0.1, maximum: 336 })).annotate({
-        description: "Latest you expect it, in hours from now. Then the user is told it's overdue.",
+        description: "Latest you expect it, in hours. Then the user is told it's overdue.",
       }),
     }),
   )
     .check(Schema.isMaxLength(MAX_LINES))
     .annotate({
       description:
-        "What has to happen before you carry on by yourself. Leave out subagents, background tasks and watched pull requests: the row already shows those.",
+        "What has to happen before you carry on by yourself. Leave out subagents, background tasks and watched pull requests: the row shows those.",
     }),
   followUps: Schema.Array(Line).check(Schema.isMaxLength(MAX_LINES)).annotate({
     description:
-      "Optional next steps you recommend, one each. Not work that was asked for, and not ideas you merely considered.",
+      "Optional next steps, one each: work you recommend, or what the user can do any time, such as install an update. Not work that was asked for, nor mere ideas.",
   }),
 });
 export type ThreadInboxStatusInput = typeof ThreadInboxStatusInput.Type;
@@ -46,12 +46,16 @@ export type ThreadInboxStatusInput = typeof ThreadInboxStatusInput.Type;
 const clean = (line: string) => sanitizeLinkedPrompt(line).text.replace(/\s+/gu, " ").trim();
 const cleanAll = (lines: ReadonlyArray<string>) => lines.map(clean).filter((line) => line !== "");
 
-/** Replaces what the thread's row in the inbox says it wants from the user or waits for. */
+/**
+ * Replaces what the thread's row in the inbox says it wants from the user or waits for. Returns the
+ * lines the user took off the row since the last call, which the new ones leave out.
+ */
 export const setThreadInboxStatus = Effect.fn("ThreadInboxStatus.set")(function* (
   threadId: ThreadId,
   input: ThreadInboxStatusInput,
 ) {
   const threads = yield* ThreadManagement.ThreadManagementService;
+  const { thread } = yield* threads.getThreadRecords(threadId, []);
   const now = yield* DateTime.now;
   const id = yield* SecureRandom.SecureRandom.pipe(Effect.flatMap((random) => random.uuidV4()));
   const status: Omit<OrchestrationV2InboxStatus, "askedAt"> = {
@@ -70,4 +74,5 @@ export const setThreadInboxStatus = Effect.fn("ThreadInboxStatus.set")(function*
     threadId,
     status,
   });
+  return thread.dismissedInboxLines?.map(({ text }) => text) ?? [];
 });

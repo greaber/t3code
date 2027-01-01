@@ -11,7 +11,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { presentThreadShell } from "./models.ts";
 import { v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import { isThreadWorking } from "./threadInbox.ts";
-import { threadInboxFacts, threadLastOpenedAt } from "./threadInboxStatus.ts";
+import { dismissibleLine, threadInboxFacts, threadLastOpenedAt } from "./threadInboxStatus.ts";
 
 const NOW = "2026-06-20T12:00:00.000Z";
 const LATER = "2026-06-20T14:00:00.000Z";
@@ -96,6 +96,25 @@ describe("threadInboxFacts", () => {
       { kind: "ask", text: "Which color?" },
       { kind: "ask", text: "Which size?" },
       { kind: "ask", text: "When?" },
+    ]);
+  });
+
+  it("lets the user dismiss what the agent recorded, not a wait or a prompt's question", () => {
+    const thread = shell(
+      { asks: ["Which size?", "When?"], followUps: ["Tidy up"], ...wait(EARLIER) },
+      {
+        pendingRuntimeRequest: {
+          id: RuntimeRequestId.make("request"),
+          kind: "user_input",
+          createdAt: at(EARLIER),
+          questions: ["Which size?"],
+        },
+      },
+    );
+    const lines = threadInboxFacts(thread, nowMs).map((fact) => dismissibleLine(thread, fact));
+    expect(lines.filter((line) => line !== null)).toEqual([
+      { kind: "ask", text: "When?" },
+      { kind: "follow-up", text: "Tidy up" },
     ]);
   });
 

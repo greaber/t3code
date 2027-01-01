@@ -140,6 +140,7 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         lastSnoozeWakeAt: null,
         suggestion: null,
         inboxStatus: null,
+        dismissedInboxLines: undefined,
         pinnedAt: null,
         pinOrderKey: null,
         activeOrderKey: null,

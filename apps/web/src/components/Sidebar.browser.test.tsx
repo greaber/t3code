@@ -634,6 +634,70 @@ describe("sidebar inbox status", () => {
   });
 });
 
+describe("dismissing a line of a thread's card", () => {
+  it("offers a cross on what the agent asks or recommends, where the user and server can use it", async () => {
+    await using _viewport = await useDesktopViewport();
+    using stack = new DisposableStack();
+    const web = project("web");
+    const thread = {
+      ...threadShell(web.id, 0),
+      inboxStatus: {
+        asks: ["Which order?"],
+        waitingFor: [{ what: "the retry limit", until: "2999-01-01T00:00:00.000Z" }],
+        followUps: ["Tidy up"],
+        askedAt: "2026-01-01T00:00:05.000Z",
+      },
+    };
+    const dispatch = vi.fn().mockResolvedValue(AsyncResult.success(undefined));
+    vi.mocked(useProjects).mockReturnValue([web]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([thread]);
+    vi.mocked(useOrchestrationCommand).mockReturnValue(dispatch);
+    const allow = (permitted: boolean, capabilities: object) => {
+      vi.mocked(useEnvironmentScope).mockReturnValue(permitted);
+      vi.mocked(readEnvironmentScope).mockReturnValue(permitted);
+      const config = { environment: { capabilities } } as unknown as EnvironmentServerConfig;
+      vi.mocked(useServerConfigs).mockReturnValue(new Map([[web.environmentId, config]]));
+    };
+    stack.defer(() => {
+      vi.mocked(useProjects).mockReset();
+      vi.mocked(useQuietThreadShells).mockReset();
+      vi.mocked(useOrchestrationCommand).mockReset();
+      vi.mocked(useServerConfigs).mockReset();
+      vi.mocked(useEnvironmentScope).mockReset();
+      vi.mocked(readEnvironmentScope).mockReset();
+    });
+    const sidebar = (
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>
+    );
+    const crossed = { name: /^Dismiss: / };
+    for (const [permitted, capabilities] of [
+      [true, {}],
+      [false, { inboxLineDismiss: true }],
+    ] as const) {
+      allow(permitted, capabilities);
+      await using screen = await render(sidebar, { router: "/" });
+      await expect.element(screen.getByText("Follow-up: Tidy up")).toBeVisible();
+      expect(screen.getByRole("button", crossed).elements()).toHaveLength(0);
+    }
+
+    allow(true, { inboxLineDismiss: true });
+    await using screen = await render(sidebar, { router: "/" });
+    const crosses = screen.getByRole("button", crossed);
+    await expect.element(crosses.first()).toBeVisible();
+    expect(crosses.elements().map((cross) => cross.getAttribute("aria-label"))).toEqual([
+      "Dismiss: For you: Which order?",
+      "Dismiss: Follow-up: Tidy up",
+    ]);
+    await crosses.last().click();
+    expect(dispatch).toHaveBeenCalledExactlyOnceWith({
+      environmentId: web.environmentId,
+      input: { threadId: thread.id, line: { kind: "follow-up", text: "Tidy up" } },
+    });
+  });
+});
+
 describe("sidebar settle and advance", () => {
   it("advances from the parent row when settling an open linked delegated task", async () => {
     using stack = new DisposableStack();
@@ -944,6 +1008,7 @@ describe("sidebar settled pagination", () => {
         [
           activeProject.environmentId,
           {
+            environment: { capabilities: {} },
             scratchWorkspaceRoot: null,
             shellThreadFamilies: false,
           } as unknown as EnvironmentServerConfig,

@@ -13,6 +13,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import codes.t3.android.data.SidebarInfo
+import codes.t3.android.protocol.InboxLine
 import codes.t3.android.protocol.UserQuestion
 import codes.t3.android.protocol.ThreadSuggestion
 import codes.t3.android.sync.CommandQueuedOffline
@@ -28,6 +29,8 @@ internal fun threadActions(): ThreadActions {
 }
 
 internal data class ThreadKey(val environmentId: String, val threadId: String)
+
+internal class DismissedLine(val key: ThreadKey, val line: InboxLine)
 
 internal class SettleUndo(val key: ThreadKey, val pinned: Boolean, before: SidebarInfo, shelf: Shelf?) {
     // An ask or failure can wake a thread without clearing its future snooze timestamp.
@@ -88,6 +91,21 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
 
     fun isChangingSettlement(key: ThreadKey) = key in changingSettlement
     fun isSettling(key: ThreadKey) = changingSettlement[key] == true
+
+    /** The line the user last took off a thread's card, while it can be brought back. */
+    var dismissed by mutableStateOf<DismissedLine?>(null)
+        private set
+
+    fun dismissLine(line: DismissedLine, dismiss: suspend () -> Unit) {
+        perform("Could not dismiss the line.") {
+            dismiss()
+            dismissed = line
+        }
+    }
+
+    fun forgetDismissed(line: DismissedLine) {
+        if (dismissed === line) dismissed = null
+    }
 
     var settleUndo by mutableStateOf<SettleUndo?>(null)
         private set

@@ -37,8 +37,8 @@ export interface ThreadNews {
   readonly kind: "overdue" | "asks" | "completed";
   /** The lines of the thread's card that a notification repeats: not what it still waits for. */
   readonly facts: ReadonlyArray<ThreadInboxFact>;
-  /** Changes when the user is asked something or a wait runs out, even in the same words as before. */
-  readonly key: string;
+  readonly askedAt: string | null;
+  readonly ranOutAt: number | null;
   /** Background work goes on, so more runs can end with the same news. */
   readonly background: boolean;
 }
@@ -86,9 +86,25 @@ export function threadNews(
     at: Math.max(endedAt, ranOut?.at ?? 0),
     kind: overdue ? "overdue" : asks ? "asks" : "completed",
     facts: [...facts.filter(isNewest), ...facts.filter((fact) => !isNewest(fact))],
-    key: JSON.stringify([facts, thread.inboxStatus?.askedAt, ranOut?.at]),
+    askedAt: thread.inboxStatus?.askedAt ?? null,
+    ranOutAt: ranOut?.at ?? null,
     background,
   };
+}
+
+/**
+ * Whether the user was asked something or a wait ran out since the last news, even in the same
+ * words. A line that is gone is no news: the user may have taken it off the card.
+ */
+export function saysMore(news: ThreadNews, told: ThreadNews | undefined): boolean {
+  return (
+    told === undefined ||
+    (news.askedAt !== null && news.askedAt !== told.askedAt) ||
+    (news.ranOutAt !== null && news.ranOutAt !== told.ranOutAt) ||
+    news.facts.some(
+      (fact) => !told.facts.some((other) => JSON.stringify(other) === JSON.stringify(fact)),
+    )
+  );
 }
 
 export interface ThreadNotificationObservation {

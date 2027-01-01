@@ -6,6 +6,9 @@
     <string name="thread_settling">Settling…</string>
     <string name="thread_settled">Thread settled</string>
     <string name="thread_undo">Undo</string>
+    <string name="thread_line_dismissed">Line dismissed</string>
+    <string name="thread_line_dismiss">Dismiss</string>
+    <string name="thread_line_dismiss_named">Dismiss: %1$s</string>
     <string name="thread_move_to_inbox">Move to Inbox</string>
     <string name="thread_agent_update">Agent update</string>
     <string name="thread_partial_answer">Partial answer</string>

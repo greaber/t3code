@@ -1,4 +1,4 @@
-import type { OrchestrationV2InboxStatus } from "@t3tools/contracts";
+import type { OrchestrationV2InboxLine, OrchestrationV2InboxStatus } from "@t3tools/contracts";
 import {
   backgroundWorkHoldsCompletion,
   isPullRequestWatchTask,
@@ -30,6 +30,17 @@ export const wantsDecision = (
 ): boolean =>
   (thread.pendingGuestMessageCount ?? 0) > 0 ||
   (thread.interactionMode === "plan" && thread.hasActionableProposedPlan);
+
+/** The line of the agent's own that a fact shows, for the user to take off the card. A prompt's question isn't one. */
+export function dismissibleLine(
+  thread: Pick<EnvironmentThreadShell, "pendingQuestions">,
+  fact: ThreadInboxFact,
+): OrchestrationV2InboxLine | null {
+  return fact.kind === "follow-up" ||
+    (fact.kind === "ask" && !thread.pendingQuestions?.includes(fact.text))
+    ? { kind: fact.kind, text: fact.text }
+    : null;
+}
 
 type InboxFactsInput = Pick<
   EnvironmentThreadShell,

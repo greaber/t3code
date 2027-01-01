@@ -17,6 +17,7 @@ import codes.t3.android.data.T3Preferences
 import codes.t3.android.data.ThreadItemEntity
 import codes.t3.android.protocol.AudioPrompt
 import codes.t3.android.protocol.FilesystemBrowseResult
+import codes.t3.android.protocol.InboxLine
 import codes.t3.android.protocol.ProviderOptionSelection
 import codes.t3.android.protocol.SnoozePresetSetting
 import codes.t3.android.protocol.T3AuthClient
@@ -701,6 +702,10 @@ class T3SyncManager(private val appContext: Context) {
     /** Wakes the thread when [until] is null. */
     suspend fun setSnooze(envId: String, threadId: String, until: Long?) {
         dispatchCommand(envId, T3Commands.snoozeThread(threadId, until))
+    }
+
+    internal suspend fun setLineDismissed(envId: String, threadId: String, line: InboxLine, dismissed: Boolean) {
+        dispatchCommand(envId, T3Commands.setLineDismissed(threadId, line, dismissed))
     }
 
     internal suspend fun dismissSuggestion(envId: String, threadId: String, suggestionId: String) {

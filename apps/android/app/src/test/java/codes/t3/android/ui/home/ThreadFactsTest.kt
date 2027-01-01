@@ -3,6 +3,7 @@ package codes.t3.android.ui.home
 import codes.t3.android.data.SidebarInfo
 import codes.t3.android.data.ThreadListRow
 import codes.t3.android.protocol.HeldWork
+import codes.t3.android.protocol.InboxLine
 import codes.t3.android.protocol.InboxStatus
 import codes.t3.android.sync.MirrorRoutes
 import codes.t3.android.ui.home.ThreadFact.Kind
@@ -58,6 +59,22 @@ class ThreadFactsTest {
         val card = arrange(question).rows.single()
         assertEquals(listOf("Which region?", "Keep the old data?", "Which problems first?").map { ThreadFact(Kind.Ask, "For you: $it") }, card.facts)
         assertEquals("the question's own time places it", 800L, card.timestamp)
+    }
+
+    @Test fun onlyTheAgentsOwnQuestionsAndFollowUpsCanBeDismissed() {
+        val thread = row.says(report.copy(asks = listOf("Which region?", "Which problems first?")))
+            .let { it.copy(sidebar = it.sidebar.copy(questions = listOf("Which region?"))) }
+        val lines = arrange(thread).rows.single().facts.map { it.text to thread.dismissibleLine(it) }
+        assertEquals(
+            listOf(
+                "For you: Which region?" to null,
+                "For you: Which problems first?" to InboxLine(InboxLine.Kind.Ask, "Which problems first?"),
+                "Waiting for: the import fix" to null,
+                "Overdue: a server" to null,
+                "Follow-up: clearer errors" to InboxLine(InboxLine.Kind.FollowUp, "clearer errors"),
+            ),
+            lines,
+        )
     }
 
     @Test fun workT3CodeSeesIsCountedOrNamedEvenWithoutAReport() {

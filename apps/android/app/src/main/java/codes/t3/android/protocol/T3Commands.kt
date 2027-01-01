@@ -11,6 +11,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
 internal data class WorktreeBase(val ref: String, val startFromOrigin: Boolean)
 
@@ -244,6 +245,17 @@ object T3Commands {
         put("commandId", newCommandId())
         put("threadId", threadId)
         put("suggestionId", suggestionId)
+    }
+
+    /** Takes a line off the thread's card, or brings it back. */
+    fun setLineDismissed(threadId: String, line: InboxLine, dismissed: Boolean): JsonObject = buildJsonObject {
+        put("type", if (dismissed) "thread.inbox-line.dismiss" else "thread.inbox-line.restore")
+        put("commandId", newCommandId())
+        put("threadId", threadId)
+        putJsonObject("line") {
+            put("kind", line.kind.wire)
+            put("text", line.text)
+        }
     }
 
     fun visitThread(threadId: String): JsonObject = buildJsonObject {

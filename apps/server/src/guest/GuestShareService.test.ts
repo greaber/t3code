@@ -9,6 +9,7 @@ import {
   GuestShareId,
   type GuestStreamEvent,
   MessageId,
+  type OrchestrationV2InboxLine,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2TurnItem,
   ProjectId,
@@ -551,21 +552,34 @@ it.effect("keeps what the agent tells the owner's inbox from guests", () =>
   Effect.gen(function* () {
     const { orchestrator, guestShares, credential } = yield* shareThread;
     const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
+    const status = {
+      asks: ["Private ask"],
+      waitingFor: [],
+      followUps: ["Private idea", "Private hint"],
+    };
     const record = (id: string) =>
       orchestrator.dispatch({
         type: "thread.inbox-status.set",
         commandId: CommandId.make(`inbox:${id}`),
         threadId,
-        status: { asks: ["Private ask"], waitingFor: [], followUps: [] },
+        status,
       });
-    const status = { asks: ["Private ask"], waitingFor: [], followUps: [] };
+    const dismiss = (line: OrchestrationV2InboxLine) =>
+      orchestrator.dispatch({
+        type: "thread.inbox-line.dismiss",
+        commandId: CommandId.make(`dismiss:${line.kind}`),
+        threadId,
+        line,
+      });
     const call = (id: string, toolName: string, input: unknown = status) =>
       writeItem(id, { type: "dynamic_tool", status: "completed", toolName, input });
     yield* record("before");
+    yield* dismiss({ kind: "ask", text: "Private ask" });
     const saved = yield* call("item:inbox-before", "mcp__t3-code__t3_inbox_status");
     assert.isTrue(Exit.isFailure(yield* Effect.exit(guestShares.item(session, saved))));
     const stream = yield* guestShares.stream(session);
     yield* record("after");
+    yield* dismiss({ kind: "follow-up", text: "Private idea" });
     yield* call("item:inbox-after", "t3_inbox_status");
     yield* call("item:inbox-suffixed", "mcp_t3-code_t3_inbox_status completed");
     yield* call("item:inbox-proxied", "mcp_t3-code_tool_call", {
@@ -579,7 +593,7 @@ it.effect("keeps what the agent tells the owner's inbox from guests", () =>
     });
     const events = Array.from(yield* Stream.runCollect(stream));
     assert.equal(events.at(-1)?.type, "ended");
-    assert.notMatch(JSON.stringify(events), /Private ask/);
+    assert.notMatch(JSON.stringify(events), /Private/);
   }).pipe(Effect.provide(layerTest)),
 );
 

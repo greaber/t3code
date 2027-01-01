@@ -228,6 +228,7 @@ export const make = Effect.gen(function* () {
       accessTokenRenewal: true,
       questionAttachments: true,
       messageInsteadOfAnswer: true,
+      inboxLineDismiss: true,
       fileAttachments: { maxUploadBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES },
       pullRequests: true,
       pullRequestChecks: true,

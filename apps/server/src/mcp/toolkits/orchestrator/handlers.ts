@@ -92,7 +92,10 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const caller = yield* McpInvocationContext.requireThreadScope(scope, "t3_inbox_status");
-      yield* ThreadInboxStatus.setThreadInboxStatus(caller.thread.threadId, input).pipe(
+      const dismissed = yield* ThreadInboxStatus.setThreadInboxStatus(
+        caller.thread.threadId,
+        input,
+      ).pipe(
         Effect.mapError(
           (error) =>
             new OrchestratorMcpFailure({
@@ -101,7 +104,11 @@ const handlers = {
             }),
         ),
       );
-      return {};
+      return dismissed.length === 0
+        ? {}
+        : {
+            note: `The user dismissed these, so they were left out: ${dismissed.map((line) => `"${line}"`).join(", ")}. Don't list them again, even reworded, unless something new makes them matter.`,
+          };
     }),
   ),
   schedule_task: McpToolAccess.either(

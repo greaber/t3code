@@ -39,10 +39,12 @@ When a thread no longer needs you, **Next** offers the one at the top of the lis
 
 On web, desktop and native Android, a card says what its thread wants from you and waits for, so you can often skip opening it:
 
-- **For you**: a question, or something only you can do. Sending any message in the thread clears it. If you answered only part of it, the agent asks for the rest again.
+- **For you**: a question, or something the agent can't go on without. Sending any message in the thread clears it. If you answered only part of it, the agent asks for the rest again.
 - **Waiting for** what has to happen before the agent carries on by itself. If that takes longer than the agent expected, the card says **Overdue** and the thread returns to **Inbox**. An answer you haven't read stays in **Inbox** too.
-- **Follow-up**: an optional next step the agent recommends. The agent takes it off once you accept it, turn it down or say you're not sure. Messages about something else leave it there.
+- **Follow-up**: an optional next step the agent recommends, or something you can do any time, such as install an update. The agent takes it off once you accept it, turn it down or say you're not sure. Messages about something else leave it there.
 - **Ready to settle**: everything you asked for is done, and the agent has nothing to add.
+
+To take a **For you** or **Follow-up** line off the card, point at the card and click the ✕ in front of the line, or tap the ✕ on Android. Choose **Undo** to bring it back. Nothing is sent to the agent. It hears about it the next time it updates the card, so that it doesn't list the line again.
 
 Agents record these themselves, so a card can be wrong or say nothing. Threads from before this feature fill in on their next turn. T3 Code adds the subagents, pull requests and background tasks it can see.
 

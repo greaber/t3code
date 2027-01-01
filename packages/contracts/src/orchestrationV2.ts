@@ -583,6 +583,13 @@ export const OrchestrationV2InboxStatus = Schema.Struct({
 });
 export type OrchestrationV2InboxStatus = typeof OrchestrationV2InboxStatus.Type;
 
+/** A line of the thread's card that the user can take off it. */
+export const OrchestrationV2InboxLine = Schema.Struct({
+  kind: Schema.Literals(["ask", "follow-up"]),
+  text: Schema.String,
+});
+export type OrchestrationV2InboxLine = typeof OrchestrationV2InboxLine.Type;
+
 const SuggestionHistory = Schema.Struct({
   suggestion: OrchestrationV2ThreadSuggestion,
   outcome: Schema.Literals(["message", "dismissed"]),
@@ -653,6 +660,17 @@ export const OrchestrationV2AppThread = Schema.Struct({
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
   suggestion: Schema.optional(Schema.NullOr(OrchestrationV2ThreadSuggestion)),
   inboxStatus: Schema.optional(Schema.NullOr(OrchestrationV2InboxStatus)),
+  /** Lines the user took off the card since the agent last set it, oldest first. */
+  dismissedInboxLines: Schema.optional(
+    Schema.Array(
+      OrchestrationV2InboxLine.mapFields((line) => ({
+        ...line,
+        /** Its place among the card's asks or follow-ups. */
+        index: NonNegativeInt,
+        askedAt: Schema.NullOr(IsoDateTime),
+      })),
+    ),
+  ),
   guestShare: Schema.optional(Schema.NullOr(ThreadGuestShare)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -3724,6 +3742,19 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     /** A newer suggestion stays: only the one the user saw is dismissed. */
     suggestionId: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("thread.inbox-line.dismiss"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    line: OrchestrationV2InboxLine,
+  }),
+  /** Undoes a dismissal until the agent sets its status again. */
+  Schema.Struct({
+    type: Schema.Literal("thread.inbox-line.restore"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    line: OrchestrationV2InboxLine,
   }),
   Schema.Struct({
     type: Schema.Literal("thread.auto-settle.set"),

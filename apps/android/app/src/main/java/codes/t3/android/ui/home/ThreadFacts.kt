@@ -1,10 +1,21 @@
 package codes.t3.android.ui.home
 
 import codes.t3.android.data.ThreadListRow
+import codes.t3.android.protocol.InboxLine
 
 /** One line on a thread's card. */
 internal data class ThreadFact(val kind: Kind, val text: String) {
     enum class Kind { Ask, Waiting, Overdue, FollowUp, Ready }
+}
+
+private fun askFact(text: String) = ThreadFact(ThreadFact.Kind.Ask, "For you: $text")
+private fun followUpFact(text: String) = ThreadFact(ThreadFact.Kind.FollowUp, "Follow-up: $text")
+
+/** The agent's own line that [fact] shows, for the user to take off the card. A prompt's question isn't one. */
+internal fun ThreadListRow.dismissibleLine(fact: ThreadFact): InboxLine? {
+    val status = sidebar.inboxStatus ?: return null
+    return status.asks.find { askFact(it) == fact && it !in sidebar.questions.orEmpty() }?.let { InboxLine(InboxLine.Kind.Ask, it) }
+        ?: status.followUps.find { followUpFact(it) == fact }?.let { InboxLine(InboxLine.Kind.FollowUp, it) }
 }
 
 private const val MAX_NAMED_TASKS = 3
@@ -16,7 +27,7 @@ internal fun ThreadListRow.facts(now: Long, remoteWorking: Boolean, wantsUser: B
     val status = sidebar.inboxStatus
     val active = running || remoteWorking
     val facts = buildList {
-        (sidebar.questions.orEmpty() + status?.asks.orEmpty()).forEach { add(ThreadFact(ThreadFact.Kind.Ask, "For you: $it")) }
+        (sidebar.questions.orEmpty() + status?.asks.orEmpty()).forEach { add(askFact(it)) }
         if (!active) {
             fun waiting(what: String) = add(ThreadFact(ThreadFact.Kind.Waiting, what))
             sidebar.heldWork?.let { held ->
@@ -36,7 +47,7 @@ internal fun ThreadListRow.facts(now: Long, remoteWorking: Boolean, wantsUser: B
                 else add(ThreadFact(ThreadFact.Kind.Overdue, "Overdue: ${it.what}"))
             }
         }
-        status?.followUps?.forEach { add(ThreadFact(ThreadFact.Kind.FollowUp, "Follow-up: $it")) }
+        status?.followUps?.forEach { add(followUpFact(it)) }
     }
     val finished = !active && runtime == "completed" && !wantsUser
     return if (status != null && finished && facts.isEmpty()) {

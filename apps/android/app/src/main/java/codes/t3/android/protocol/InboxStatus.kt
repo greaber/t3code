@@ -17,6 +17,11 @@ data class InboxStatus(
     data class Wait(val what: String, val until: Long)
 }
 
+/** A line of a thread's card that the user can take off it: OrchestrationV2InboxLine in packages/contracts. */
+data class InboxLine(val kind: Kind, val text: String) {
+    enum class Kind(val wire: String) { Ask("ask"), FollowUp("follow-up") }
+}
+
 /** The background work that holds a thread. An unnamed task is blank. */
 @Serializable
 data class HeldWork(val agents: Int = 0, val pullRequests: Int = 0, val tasks: List<String> = emptyList())

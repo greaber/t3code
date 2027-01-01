@@ -41,6 +41,7 @@ import { inboxFactText } from "./sidebar/SidebarThreadFacts";
 import {
   createThreadNotificationGate,
   isSnoozedForNotification,
+  saysMore,
   threadNeedsNotificationAttention,
   threadNews,
   type ThreadNews,
@@ -67,7 +68,7 @@ interface WatchedEnvironment {
   previous: Map<ThreadId, NotificationState>;
   reconnecting: boolean;
   /** The news each thread's last notification gave. */
-  readonly told: Map<ThreadId, string>;
+  readonly told: Map<ThreadId, ThreadNews>;
   stopDeadline: () => void;
   readonly reobserve: () => void;
   readonly gate: ReturnType<typeof createThreadNotificationGate<ThreadId>>;
@@ -395,7 +396,7 @@ export function startThreadNotifications(
       };
       // The user saw this news or set it aside, so a later run that ends with it has nothing new.
       if (state.news && (!prior || silence.archived || silence.quiet || silence.snoozed)) {
-        entry.told.set(state.thread.id, state.news.key);
+        entry.told.set(state.thread.id, state.news);
       }
       entry.gate.observe(state.thread.id, prior, state, silence);
     }
@@ -417,9 +418,9 @@ export function startThreadNotifications(
         const { news, status } = state;
         if (news !== null && kind === "completion") {
           const told = entry.told.get(threadId);
-          entry.told.set(threadId, news.key);
+          entry.told.set(threadId, news);
           // Each subagent that returns ends another run, which repeats the same question.
-          if (news.background && told === news.key) return;
+          if (news.background && !saysMore(news, told)) return;
         }
         present(environmentId, state, status === "failed" || status === "limited" ? "input" : kind);
       }),

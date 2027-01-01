@@ -1,5 +1,6 @@
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { useThreadActions } from "./useThreadActions";
@@ -19,6 +20,8 @@ const commands = vi.hoisted(() => ({
   snooze: vi.fn(),
   unsnooze: vi.fn(),
   reorderActive: vi.fn(),
+  dismissInboxLine: vi.fn(),
+  restoreInboxLine: vi.fn(),
 }));
 const router = vi.hoisted(() => {
   const listeners = new Set<(event: { action: { type: string } }) => void>();
@@ -99,6 +102,10 @@ vi.mock("../state/use-atom-command", () => ({
         return commands.unsnooze;
       case threadEnvironment.reorderActive:
         return commands.reorderActive;
+      case threadEnvironment.dismissInboxLine:
+        return commands.dismissInboxLine;
+      case threadEnvironment.restoreInboxLine:
+        return commands.restoreInboxLine;
       default:
         return vi.fn();
     }
@@ -163,6 +170,25 @@ describe("pin", () => {
     vi.mocked(announce).mockClear();
     await useThreadActions().pinThread(target);
     expect(announce).toHaveBeenCalledExactlyOnceWith("Pinned 1 thread");
+  });
+});
+
+describe("dismissed line Undo", () => {
+  it("brings back each line dismissed in a row, and nothing for one that failed", async () => {
+    const actions = useThreadActions();
+    const lines = ["Update the app", "Tidy up"].map((text) => ({
+      kind: "follow-up" as const,
+      text,
+    }));
+    for (const line of lines) await actions.dismissInboxLine(target, line);
+    expect(useThreadUndoNotice.getState().notice).toMatchObject({ action: "Dismissed", count: 2 });
+    commands.dismissInboxLine.mockResolvedValue(AsyncResult.failure(Cause.fail("offline")));
+    const failed = await actions.dismissInboxLine(target, { kind: "ask", text: "Which order?" });
+    expect(failed._tag).toBe("Failure");
+    await currentUndo()();
+    expect(
+      commands.restoreInboxLine.mock.calls.map(([call]) => call.input.line.text).sort(),
+    ).toEqual(["Tidy up", "Update the app"]);
   });
 });
 
