@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 15,
-    "identityHash": "932f0c8dd6817392ee3a9f3d4bd23c7b",
+    "identityHash": "7f7799ef66d6aab2625dd687c172ad4e",
     "entities": [
       {
         "tableName": "tailnets",
@@ -230,7 +230,7 @@
       },
       {
         "tableName": "threads",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`environmentId` TEXT NOT NULL, `threadId` TEXT NOT NULL, `projectId` TEXT NOT NULL, `title` TEXT NOT NULL, `status` TEXT NOT NULL, `branch` TEXT, `worktreePath` TEXT, `providerInstanceId` TEXT NOT NULL, `model` TEXT NOT NULL, `modelOptionsJson` TEXT, `runtimeMode` TEXT NOT NULL, `interactionMode` TEXT NOT NULL, `activeRunId` TEXT, `latestVisibleMessageText` TEXT, `latestVisibleMessageRole` TEXT, `hasPendingRequest` INTEGER NOT NULL, `pendingRequestKind` TEXT, `pendingRequestId` TEXT, `hasActionablePlan` INTEGER NOT NULL, `pinnedAt` INTEGER, `archivedAt` INTEGER, `settledOverride` TEXT, `settledAt` INTEGER, `linkedPrUrl` TEXT, `linkedPrNumber` INTEGER, `linkedPrState` TEXT, `isSubagent` INTEGER NOT NULL, `lastSyncedSequence` INTEGER, `historyCursor` TEXT, `updatedAt` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `lastVisitedAt` INTEGER, `pinOrderKey` TEXT, `unsettledAt` INTEGER, `requestedAt` INTEGER, `completedAt` INTEGER, `sentAt` INTEGER, `activityAt` INTEGER, `snoozedAt` INTEGER, `snoozedUntil` INTEGER, `questionAt` INTEGER, `questions` TEXT, `parentEnvironmentId` TEXT, `parentThreadId` TEXT, `continuedEnvironmentId` TEXT, `continuedThreadId` TEXT, `sidebarStatus` TEXT, `childRunLive` INTEGER, `sideChat` INTEGER, `hasGuestRequest` INTEGER, `blockedOnThreadWait` INTEGER, `hasError` INTEGER, `quietStop` INTEGER, `suggestionJson` TEXT, `inboxStatus` TEXT, `heldWork` TEXT, `lastOpenedAt` INTEGER, PRIMARY KEY(`environmentId`, `threadId`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`environmentId` TEXT NOT NULL, `threadId` TEXT NOT NULL, `projectId` TEXT NOT NULL, `title` TEXT NOT NULL, `status` TEXT NOT NULL, `branch` TEXT, `worktreePath` TEXT, `providerInstanceId` TEXT NOT NULL, `model` TEXT NOT NULL, `modelOptionsJson` TEXT, `runtimeMode` TEXT NOT NULL, `interactionMode` TEXT NOT NULL, `activeRunId` TEXT, `latestVisibleMessageText` TEXT, `latestVisibleMessageRole` TEXT, `hasPendingRequest` INTEGER NOT NULL, `pendingRequestKind` TEXT, `pendingRequestId` TEXT, `hasActionablePlan` INTEGER NOT NULL, `pinnedAt` INTEGER, `archivedAt` INTEGER, `settledOverride` TEXT, `settledAt` INTEGER, `linkedPrUrl` TEXT, `linkedPrNumber` INTEGER, `linkedPrState` TEXT, `isSubagent` INTEGER NOT NULL, `lastSyncedSequence` INTEGER, `historyCursor` TEXT, `updatedAt` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `lastVisitedAt` INTEGER, `pinOrderKey` TEXT, `unsettledAt` INTEGER, `requestedAt` INTEGER, `completedAt` INTEGER, `sentAt` INTEGER, `activityAt` INTEGER, `snoozedAt` INTEGER, `snoozedUntil` INTEGER, `questionAt` INTEGER, `questions` TEXT, `parentEnvironmentId` TEXT, `parentThreadId` TEXT, `continuedEnvironmentId` TEXT, `continuedThreadId` TEXT, `sidebarStatus` TEXT, `childRunLive` INTEGER, `sideChat` INTEGER, `hasGuestRequest` INTEGER, `blockedOnThreadWait` INTEGER, `hasError` INTEGER, `quietStop` INTEGER, `suggestionJson` TEXT, `inboxStatus` TEXT, `heldWork` TEXT, `answeredAt` INTEGER, `lastOpenedAt` INTEGER, PRIMARY KEY(`environmentId`, `threadId`))",
         "fields": [
           {
             "fieldPath": "environmentId",
@@ -569,6 +569,12 @@
             "notNull": false
           },
           {
+            "fieldPath": "sidebar.answeredAt",
+            "columnName": "answeredAt",
+            "affinity": "INTEGER",
+            "notNull": false
+          },
+          {
             "fieldPath": "sidebar.lastOpenedAt",
             "columnName": "lastOpenedAt",
             "affinity": "INTEGER",
@@ -897,7 +903,7 @@
     "views": [],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '932f0c8dd6817392ee3a9f3d4bd23c7b')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '7f7799ef66d6aab2625dd687c172ad4e')"
     ]
   }
 }

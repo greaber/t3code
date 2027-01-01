@@ -497,6 +497,15 @@ class ProtocolTests {
         assertEquals(0L, opened("""${visited(8)},"opens":null"""))
     }
 
+    @Test fun aWaitingThreadKeepsWhenTheUsersLastMessageWasAnswered() {
+        fun answered(fields: String) = T3ProtocolParser.parseThreadShell(
+            json.parseToJsonElement("""{"id":"t","createdAt":"1970-01-01T00:00:05.000Z"$fields}""").jsonObject,
+        )!!.sidebar.answeredAt
+        assertEquals(6_000L, answered(""","latestUserAuthoredRunCompletedAt":"1970-01-01T00:00:06.000Z""""))
+        assertEquals(null, answered(""","latestUserAuthoredRunCompletedAt":null"""))
+        assertEquals(null, answered(""))
+    }
+
     @Test
     fun historyPreservesOpaqueCursorsAndResolvesTheServerRoute() = runBlocking {
         MockWebServer().use { server ->

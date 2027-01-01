@@ -970,6 +970,26 @@ function inboxStatusWithoutAsks(status: InboxStatus): InboxStatus {
     : { ...status, asks: [], askedAt: null };
 }
 
+/**
+ * Asks keep the age of the oldest, so the longest wait comes first in Needs you. A snooze hides the
+ * asks it was set on, so one that joins them later counts from now and ends the snooze.
+ */
+function inboxAskedAt(
+  thread: OrchestrationV2AppThread,
+  asks: ReadonlyArray<string>,
+  now: DateTime.Utc,
+): string | null {
+  if (asks.length === 0) return null;
+  const previous = thread.inboxStatus;
+  if (previous?.askedAt == null) return DateTime.formatIso(now);
+  const snoozed =
+    thread.snoozedAt != null &&
+    Date.parse(previous.askedAt) <= DateTime.toEpochMillis(thread.snoozedAt);
+  return snoozed && asks.some((ask) => !previous.asks.includes(ask))
+    ? DateTime.formatIso(now)
+    : previous.askedAt;
+}
+
 /** A message from the user answers the agent's asks and reopens work the agent called done. */
 function inboxStatusAfterUserMessage(status: InboxStatus): InboxStatus {
   return status != null && status.waitingFor.length + status.followUps.length === 0
@@ -5503,7 +5523,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...thread,
             archivedAt: now,
             suggestion: null,
-            inboxStatus: inboxStatusWithoutAsks(thread.inboxStatus),
             titleRegeneration: null,
             guestShare: null,
             pullRequests: thread.pullRequests?.map((link) => withPullRequestWatch(link, undefined)),
@@ -5526,8 +5545,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             snoozedUntil: null,
             snoozedAt: null,
             suggestion: null,
-            // Settling a thread is the user's answer. A later wake must not ask again.
-            inboxStatus: inboxStatusWithoutAsks(thread.inboxStatus),
             updatedAt:
               alreadySettled && thread.snoozedUntil == null && thread.snoozedAt == null
                 ? thread.updatedAt
@@ -5572,10 +5589,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...thread,
             inboxStatus: {
               ...command.status,
-              askedAt:
-                command.status.asks.length === 0
-                  ? null
-                  : (thread.inboxStatus?.askedAt ?? DateTime.formatIso(now)),
+              askedAt: inboxAskedAt(thread, command.status.asks, now),
             },
           };
         case "thread.unsnooze": {
@@ -8118,6 +8132,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           projection.thread.settledOverride === "active"
             ? (projection.thread.unsettledAt ?? null)
             : now,
+        // Settling answered the asks, so a wake must not repeat them. Undo still brings them back.
+        ...(projection.thread.settledOverride === "settled"
+          ? { inboxStatus: inboxStatusWithoutAsks(projection.thread.inboxStatus) }
+          : {}),
         updatedAt: now,
       };
       const event = yield* emit(
@@ -17513,11 +17531,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const writtenByUser =
           command.createdBy === "user" &&
           command.scheduledTaskId === undefined &&
-          command.idleCompaction === undefined &&
-          !isNativeMaintenanceCommand(command);
-        const inboxStatus = writtenByUser
-          ? inboxStatusAfterUserMessage(thread.inboxStatus)
-          : thread.inboxStatus;
+          command.idleCompaction === undefined;
+        const inboxStatus =
+          writtenByUser && !isNativeMaintenanceCommand(command)
+            ? inboxStatusAfterUserMessage(thread.inboxStatus)
+            : thread.inboxStatus;
         if (
           sendsSuggestion ||
           (writtenByUser && thread.suggestion != null) ||

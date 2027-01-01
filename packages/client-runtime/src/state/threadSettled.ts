@@ -89,6 +89,14 @@ function pendingQuestionAt(shell: ThreadSnoozeShell): string | null {
   );
 }
 
+/** The latest time the thread began to ask something: with a question prompt, or in what its agent records. */
+function latestAskAt(shell: ThreadSnoozeShell): string | null {
+  const questionAt = pendingQuestionAt(shell);
+  const askedAt = shell.inboxStatus?.askedAt ?? null;
+  if (questionAt === null || askedAt === null) return questionAt ?? askedAt;
+  return Date.parse(askedAt) > Date.parse(questionAt) ? askedAt : questionAt;
+}
+
 /**
  * Only a request for the user or a fresh failure ends a snooze early. Completed runs never do:
  * a snoozed long-running thread keeps waking itself for background work and stays hidden
@@ -193,7 +201,7 @@ export function threadWokeAt(
   // than that visit's lastVisitedAt).
   if (threadRaisedHandWhileSnoozed(shell)) {
     const failedAt = failureEdgeAt(shell);
-    const questionAt = pendingQuestionAt(shell);
+    const questionAt = latestAskAt(shell);
     const freshFailure =
       failedAt != null &&
       (shell.snoozedAt == null || Date.parse(failedAt) > Date.parse(shell.snoozedAt));

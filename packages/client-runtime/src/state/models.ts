@@ -210,6 +210,8 @@ export interface EnvironmentThreadShell {
   readonly blockedOnThreadWait?: boolean;
   readonly latestUserMessageAt: string | null;
   readonly latestUserAuthoredMessageAt?: string | null;
+  /** When the run that answers that message ended; present only while the thread reports a wait. */
+  readonly latestUserAuthoredRunCompletedAt?: string | null;
   readonly hasPendingApprovals: boolean;
   readonly hasPendingUserInput: boolean;
   readonly pendingUserInputAt?: string | null;
@@ -384,6 +386,11 @@ export function presentThreadShell(
     ...(thread.latestUserAuthoredMessageAt === undefined
       ? {}
       : { latestUserAuthoredMessageAt: nullableIso(thread.latestUserAuthoredMessageAt) }),
+    ...(thread.latestUserAuthoredRunCompletedAt === undefined
+      ? {}
+      : {
+          latestUserAuthoredRunCompletedAt: nullableIso(thread.latestUserAuthoredRunCompletedAt),
+        }),
     hasPendingApprovals:
       thread.pendingRuntimeRequest !== null &&
       thread.pendingRuntimeRequest.kind !== "user_input" &&

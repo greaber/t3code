@@ -1403,6 +1403,7 @@ type ShellThreadRow = {
   readonly pending_link_request_payload_json: string | null;
   readonly latest_user_message_at: string | null;
   readonly latest_user_authored_message_at: string | null;
+  readonly latest_user_authored_run_completed_at: string | null;
   readonly has_actionable_proposed_plan: number;
 };
 
@@ -2052,8 +2053,8 @@ export function threadShellFromProjection(
       (left, right) =>
         DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
     );
-  const latestUserAuthoredMessageAt =
-    userMessages.find((message) => message.createdBy === "user")?.updatedAt ?? null;
+  const latestUserAuthoredMessage = userMessages.find((message) => message.createdBy === "user");
+  const latestUserAuthoredMessageAt = latestUserAuthoredMessage?.updatedAt ?? null;
   const latestCompletedRunRequestedAt =
     runs
       .filter((run) => run.status === "completed")
@@ -2168,6 +2169,13 @@ export function threadShellFromProjection(
     latestVisibleMessage: null,
     latestUserMessageAt: latestUserMessage?.updatedAt ?? null,
     latestUserAuthoredMessageAt,
+    ...(projection.thread.inboxStatus?.waitingFor.length
+      ? {
+          latestUserAuthoredRunCompletedAt:
+            projection.runs.find((run) => run.id === latestUserAuthoredMessage?.runId)
+              ?.completedAt ?? null,
+        }
+      : {}),
     hasActionableProposedPlan: projection.plans.some(
       (plan) => plan.kind === "proposed_plan" && plan.status === "active",
     ),
@@ -2308,6 +2316,7 @@ type ShellThreadState = {
   readonly pendingRuntimeRequest: OrchestrationV2PendingRuntimeRequestSummary | null;
   readonly latestUserMessageAt: DateTime.Utc | null;
   readonly latestUserAuthoredMessageAt: DateTime.Utc | null;
+  readonly latestUserAuthoredRunCompletedAt: DateTime.Utc | null;
   readonly hasActionableProposedPlan: boolean;
   readonly pendingBackgroundTasks: OrchestrationV2ThreadShell["pendingBackgroundTasks"];
   readonly providerInstanceHistory: OrchestrationV2ThreadShell["providerInstanceHistory"];
@@ -2491,6 +2500,9 @@ function shellFromState(input: {
     latestVisibleMessage: null,
     latestUserMessageAt: input.state.latestUserMessageAt,
     latestUserAuthoredMessageAt: input.state.latestUserAuthoredMessageAt,
+    ...(input.state.thread.inboxStatus?.waitingFor.length
+      ? { latestUserAuthoredRunCompletedAt: input.state.latestUserAuthoredRunCompletedAt }
+      : {}),
     hasActionableProposedPlan: input.state.hasActionableProposedPlan,
     pendingBackgroundTasks: input.state.pendingBackgroundTasks,
     providerInstanceHistory: input.state.providerInstanceHistory,
@@ -9496,6 +9508,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 ORDER BY message.updated_at DESC, message.message_id DESC
                 LIMIT 1
               ) AS latest_user_authored_message_at,
+              CASE WHEN json_valid(t.payload_json)
+                AND json_array_length(t.payload_json, '$.inboxStatus.waitingFor') > 0
+              THEN (
+                SELECT answer.completed_at
+                FROM orchestration_v2_projection_messages message
+                LEFT JOIN orchestration_v2_projection_runs answer ON answer.run_id = message.run_id
+                WHERE message.thread_id = t.thread_id
+                  AND message.role = 'user'
+                  AND json_extract(message.payload_json, '$.createdBy') = 'user'
+                  AND NOT ${isIdleCompactionMessage("message")}
+                ORDER BY message.updated_at DESC, message.message_id DESC
+                LIMIT 1
+              ) END AS latest_user_authored_run_completed_at,
               EXISTS (
                 SELECT 1
                 FROM orchestration_v2_projection_plans plan
@@ -10304,6 +10329,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               ? null
               : DateTime.makeUnsafe(row.latest_user_message_at),
           latestUserAuthoredMessageAt,
+          latestUserAuthoredRunCompletedAt:
+            row.latest_user_authored_run_completed_at === null
+              ? null
+              : DateTime.makeUnsafe(row.latest_user_authored_run_completed_at),
           hasActionableProposedPlan: row.has_actionable_proposed_plan === 1,
           pendingBackgroundTasks,
           providerInstanceHistory: providerInstanceHistoryForShell({

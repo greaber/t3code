@@ -228,7 +228,7 @@ interface ThreadDao {
                snoozedAt, snoozedUntil, questionAt, questions, parentEnvironmentId, parentThreadId,
                continuedEnvironmentId, continuedThreadId, sidebarStatus, childRunLive, sideChat,
                hasGuestRequest, blockedOnThreadWait, hasError, quietStop, suggestionJson,
-               inboxStatus, heldWork, lastOpenedAt
+               inboxStatus, heldWork, answeredAt, lastOpenedAt
         FROM threads
         """,
     )

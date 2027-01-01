@@ -285,6 +285,32 @@ describe("createInboxReturnTracker", () => {
     ]);
   });
 
+  it("sorts an overdue thread by its deadline when nobody saw it return", () => {
+    vi.setSystemTime(Date.parse("1970-01-01T02:00:00Z"));
+    const ended = (id: string, completedAt: string, until?: string) => ({
+      ...thread(id, false),
+      createdAt: "1970-01-01T00:00:00Z",
+      latestRun: {
+        runId: RunId.make(id),
+        status: "completed" as const,
+        requestedAt: completedAt,
+        startedAt: completedAt,
+        completedAt,
+        assistantMessageId: null,
+      },
+      inboxStatus:
+        until === undefined
+          ? null
+          : { asks: [], waitingFor: [{ what: "a fix", until }], followUps: ["x"], askedAt: null },
+    });
+    const sorted = sortInboxThreadsByReturn([
+      ended("open-wait", "1970-01-01T00:10:00Z", "1970-01-01T03:00:00Z"),
+      ended("done", "1970-01-01T00:30:00Z"),
+      ended("overdue", "1970-01-01T00:20:00Z", "1970-01-01T01:00:00Z"),
+    ]);
+    expect(sorted.map(({ id }) => id)).toEqual(["overdue", "done", "open-wait"]);
+  });
+
   it("cancels pending timers for removed threads and disabled shelves", () => {
     const tracker = createInboxReturnTracker();
     const notify = vi.fn();

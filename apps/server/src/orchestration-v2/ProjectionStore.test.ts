@@ -1810,6 +1810,89 @@ it.effect("shells flag a latest run triggered by a provider background wake", ()
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("a waiting thread's shell keeps when the user's last message was answered", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = yield* addRolledBackRecoveryCandidate("answered");
+    const { runs, thread } = yield* store.getThreadProjection(threadId);
+    const run = runs[0]!;
+    const after = (minutes: number) => DateTime.add(run.requestedAt, { minutes });
+    const answeredAt = Effect.gen(function* () {
+      const shells = [
+        yield* store.getThreadShell(threadId),
+        ProjectionStore.threadShellFromProjection(yield* store.getThreadProjection(threadId)),
+      ].map((shell) => shell?.latestUserAuthoredRunCompletedAt);
+      assert.deepEqual(shells[0], shells[1]);
+      return shells[0];
+    });
+    const turn = Effect.fn(function* (
+      ordinal: number,
+      createdBy: "user" | "agent",
+      completedAt: DateTime.Utc | null,
+    ) {
+      const runId = RunId.make(`answered:${ordinal}`);
+      const userMessageId = MessageId.make(`answered:${ordinal}`);
+      yield* store.apply({
+        id: EventId.make(`answered:${ordinal}:message`),
+        type: "message.updated",
+        threadId,
+        occurredAt: after(ordinal),
+        payload: {
+          id: userMessageId,
+          threadId,
+          runId,
+          nodeId: null,
+          createdBy,
+          creationSource: "web",
+          role: "user",
+          text: "Check it",
+          attachments: [],
+          streaming: false,
+          createdAt: after(ordinal),
+          updatedAt: after(ordinal),
+        },
+      });
+      yield* store.apply({
+        id: EventId.make(`answered:${ordinal}:run`),
+        type: "run.created",
+        threadId,
+        occurredAt: after(ordinal),
+        payload: {
+          ...run,
+          id: runId,
+          ordinal,
+          userMessageId,
+          status: completedAt === null ? "running" : "completed",
+          requestedAt: after(ordinal),
+          completedAt,
+        },
+      });
+    });
+    yield* turn(2, "user", after(3));
+    assert.isUndefined(yield* answeredAt);
+    yield* store.apply({
+      id: EventId.make("answered:waits"),
+      type: "thread.metadata-updated",
+      threadId,
+      occurredAt: after(3),
+      payload: {
+        ...thread,
+        inboxStatus: {
+          asks: [],
+          waitingFor: [{ what: "the fix", until: "2099-01-01T00:00:00.000Z" }],
+          followUps: [],
+          askedAt: null,
+        },
+      },
+    });
+    assert.deepEqual(yield* answeredAt, after(3));
+    yield* turn(5, "agent", after(6));
+    assert.deepEqual(yield* answeredAt, after(3));
+    yield* turn(7, "user", null);
+    assert.isNull(yield* answeredAt);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("SQL queue readiness skips held runs without bypassing active work", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;

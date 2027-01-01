@@ -207,12 +207,14 @@ internal class SidebarOrder {
             // Background wakes must not move a thread with follow-ups in and out of the inbox, and work
             // on another machine is not this thread answering.
             val offers = !status?.followUps.isNullOrEmpty() && !(t.running && t.runAnswersUser)
-            // An answer stays in the inbox until the user has read it.
-            val unreadAnswer = t.runAnswersUser && t.lastVisitedAt != null && (info.completedAt ?: 0L) > t.lastVisitedAt
+            // An answer stays in the inbox until the user has read it, whatever woke the thread since.
+            val unreadAnswer = t.lastVisitedAt != null && (info.answeredAt ?: 0L) > t.lastVisitedAt
+            val overdueAt = waits.minOfOrNull { it.until }?.takeIf { it <= now }
             val working = !waitingForInput && !t.asks && !offers && when {
                 active -> true
+                overdueAt != null -> false
                 t.runtime == "idle" -> !plan
-                else -> t.runtime == "completed" && waits.isNotEmpty() && waits.all { it.until > now } &&
+                else -> t.runtime == "completed" && waits.isNotEmpty() &&
                     !plan && info.hasGuestRequest != true && !unreadAnswer
             }
             val prev = states[key]
@@ -241,7 +243,7 @@ internal class SidebarOrder {
                 }
                 Shelf.Pinned -> t.createdAt
                 Shelf.Active -> maxOf(t.createdAt, info.unsettledAt ?: 0L, info.requestedAt ?: 0L,
-                    info.completedAt ?: 0L, returnedAt ?: 0L)
+                    info.completedAt ?: 0L, overdueAt ?: 0L, returnedAt ?: 0L)
                 Shelf.Working -> maxOf(t.createdAt, info.sentAt ?: 0L)
                 Shelf.Snoozed -> requireNotNull(info.snoozedUntil)
                 Shelf.Settled -> t.settledAt ?: info.activityAt ?: t.updatedAt

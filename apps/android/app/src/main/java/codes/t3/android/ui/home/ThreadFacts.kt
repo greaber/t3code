@@ -41,5 +41,5 @@ internal fun ThreadListRow.facts(now: Long, remoteWorking: Boolean, wantsUser: B
     val finished = !active && runtime == "completed" && !wantsUser
     return if (status != null && finished && facts.isEmpty()) {
         listOf(ThreadFact(ThreadFact.Kind.Ready, "Ready to settle"))
-    } else facts
+    } else facts.distinct() // An agent can record the question its prompt asks.
 }

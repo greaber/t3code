@@ -136,6 +136,8 @@ data class SidebarInfo(
     val suggestionJson: String? = null,
     @field:TypeConverters(InboxConverters::class) val inboxStatus: InboxStatus? = null,
     @field:TypeConverters(InboxConverters::class) val heldWork: HeldWork? = null,
+    /** When the run that answers the user's last message ended; sent only while the thread reports a wait. */
+    val answeredAt: Long? = null,
     /** When the user last had the thread open: 0 for never, null if its server doesn't say. */
     val lastOpenedAt: Long? = null,
 ) {

@@ -647,6 +647,7 @@ object T3ProtocolParser {
             heldWork = if (held.isEmpty()) null else HeldWork(
                 agents.size, watches.size, commands.map { it.string("description").orEmpty().trim() },
             ),
+            answeredAt = time("latestUserAuthoredRunCompletedAt"),
             lastOpenedAt = if ("lastVisitedAt" !in obj) null else {
                 // Without an open, the visit is only the mark that tells read from unread, which nobody made.
                 val opened = ((obj["opens"] as? JsonObject)?.get("openedAt") as? JsonPrimitive)?.doubleOrNull?.toLong()

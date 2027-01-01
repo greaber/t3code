@@ -51,7 +51,8 @@ class ThreadFactsTest {
     }
 
     @Test fun aPendingQuestionShowsItsLinesBeforeTheRecordedAsks() {
-        val asked = row.says(report.copy(waitingFor = emptyList(), followUps = emptyList()))
+        // The agent recorded one of the questions too, which adds nothing to the card.
+        val asked = row.says(report.copy(asks = listOf("Which region?", "Which problems first?"), waitingFor = emptyList(), followUps = emptyList()))
         val question = asked.copy(hasPendingRequest = true, pendingRequestKind = "user_input",
             sidebar = asked.sidebar.copy(questions = listOf("Which region?", "Keep the old data?"), questionAt = 800))
         val card = arrange(question).rows.single()
@@ -110,6 +111,12 @@ class ThreadFactsTest {
         assertEquals("the first one overdue is enough", listOf(Shelf.Active to "other", Shelf.Active to "root") to 90_000L, shelf(52_000))
         assertEquals(listOf("Overdue: its turn", "Overdue: a fix"), lines(waiting, now = 92_000))
         assertEquals("a pinned card turns overdue on time", 50_000L, arrange(waiting.copy(pinnedAt = 5)).nextChange)
+        assertEquals("a restarted app sorts it by its deadline", listOf("other", "root"), SidebarOrder()
+            .arrange(listOf(waiting, other), routes, routes.activeIds, 52_000).listed.map { it.thread.threadId })
+        assertEquals(listOf("root", "other"), SidebarOrder().arrange(listOf(waiting, other.copy(sidebar = SidebarInfo(completedAt = 45_000))),
+            routes, routes.activeIds, 52_000).listed.map { it.thread.threadId })
+        assertEquals("overdue while its subagents work", Shelf.Active, SidebarOrder().arrange(listOf(waiting.copy(sidebar =
+            waiting.sidebar.copy(sidebarStatus = "idle"))), routes, routes.activeIds, 52_000).listed.single().shelf)
         assertEquals("a failed thread comes back", Shelf.Active, SidebarOrder()
             .arrange(listOf(waiting.copy(status = "failed")), routes, routes.activeIds, 1_000).listed.single().shelf)
     }
@@ -132,8 +139,8 @@ class ThreadFactsTest {
         assertEquals(Shelf.Working, shelf(info { this }))
         assertEquals("a guest's message", Shelf.Active, shelf(info { copy(hasGuestRequest = true) }))
         assertEquals("a plan", Shelf.Active, shelf(info { this }.copy(interactionMode = "plan", hasActionablePlan = true)))
-        val answered = info { copy(sentAt = 150, requestedAt = 150) }
-        assertEquals("an answer not read yet", Shelf.Active, shelf(answered))
+        val answered = info { copy(answeredAt = 180) }
+        assertEquals("an answer not read yet, and a wake since", Shelf.Active, shelf(answered))
         assertEquals(Shelf.Working, shelf(answered.copy(lastVisitedAt = 200)))
         assertEquals("a new ask ends a snooze", Shelf.NeedsYou, shelf(row.copy(sidebar = SidebarInfo(
             inboxStatus = InboxStatus(asks = listOf("Which one?"), askedAt = 950), snoozedAt = 900, snoozedUntil = 2_000))))

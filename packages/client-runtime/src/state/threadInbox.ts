@@ -16,6 +16,7 @@ type WorkingThreadInput = Pick<
   | "remoteWorking"
   | "inboxStatus"
   | "latestUserAuthoredMessageAt"
+  | "latestUserAuthoredRunCompletedAt"
   | "lastVisitedAt"
   | "pendingGuestMessageCount"
 >;
@@ -33,15 +34,19 @@ function runAnswersUser(thread: WorkingThreadInput): boolean {
   return sentAt !== null && (requestedAt === null || sentAt >= requestedAt);
 }
 
+const isOverdue = (thread: Pick<EnvironmentThreadShell, "inboxStatus">, nowMs: number) =>
+  (overdueAt(thread.inboxStatus) ?? Infinity) <= nowMs;
+
 /** Waits T3 Code can't see keep a thread in Working only while it has nothing for the user. */
-function onlyWaits(thread: WorkingThreadInput, nowMs: number): boolean {
-  const until = overdueAt(thread.inboxStatus);
-  if (until === null || until <= nowMs || thread.latestRun?.status !== "completed") return false;
+function onlyWaits(thread: WorkingThreadInput): boolean {
+  if (!thread.inboxStatus?.waitingFor.length || thread.latestRun?.status !== "completed") {
+    return false;
+  }
   if (wantsDecision(thread)) return false;
-  // An answer stays in the inbox until the user has read it.
-  const completedAt = toSortableTimestamp(thread.latestRun.completedAt ?? undefined) ?? 0;
+  // An answer stays in the inbox until the user has read it, whatever woke the thread since.
+  const answeredAt = toSortableTimestamp(thread.latestUserAuthoredRunCompletedAt ?? undefined);
   const visitedAt = toSortableTimestamp(thread.lastVisitedAt ?? undefined);
-  return !(runAnswersUser(thread) && visitedAt !== null && completedAt > visitedAt);
+  return answeredAt === null || visitedAt === null || answeredAt <= visitedAt;
 }
 
 /** Whether the thread has nothing for the user and carries on by itself. */
@@ -58,7 +63,8 @@ export function isThreadWorking(thread: WorkingThreadInput, nowMs = clockMs()): 
     if (status.followUps.length > 0 && !answering) return false;
   }
   if (thread.remoteWorking) return true;
-  if (!active && thread.runtime?.status !== "idle") return onlyWaits(thread, nowMs);
+  if (!active && isOverdue(thread, nowMs)) return false;
+  if (!active && thread.runtime?.status !== "idle") return onlyWaits(thread);
   const run = thread.latestRun;
   const runSettled =
     run !== null &&
@@ -92,13 +98,14 @@ export function asLaunchingThread<T extends EnvironmentThreadShell>(thread: T): 
 
 type InboxThreadInput = Pick<
   EnvironmentThreadShell,
-  "id" | "environmentId" | "createdAt" | "unsettledAt" | "latestRun"
+  "id" | "environmentId" | "createdAt" | "unsettledAt" | "latestRun" | "inboxStatus"
 >;
 
 export function sortInboxThreadsByReturn<T extends InboxThreadInput>(
   threads: readonly T[],
   observedReturnAt?: (thread: T) => number | undefined,
 ): T[] {
+  const now = clockMs();
   const timestamps = new Map(
     threads.map((thread) => [
       thread,
@@ -107,6 +114,7 @@ export function sortInboxThreadsByReturn<T extends InboxThreadInput>(
         toSortableTimestamp(thread.unsettledAt ?? undefined) ?? 0,
         toSortableTimestamp(thread.latestRun?.requestedAt ?? undefined) ?? 0,
         toSortableTimestamp(thread.latestRun?.completedAt ?? undefined) ?? 0,
+        isOverdue(thread, now) ? overdueAt(thread.inboxStatus)! : 0,
         observedReturnAt?.(thread) ?? 0,
       ),
     ]),

@@ -91,7 +91,8 @@ describe("threadInboxFacts", () => {
         questions: ["Which color?", "Which size?"],
       },
     };
-    expect(threadInboxFacts(shell({ asks: ["When?"] }, asking), nowMs)).toEqual([
+    // The agent recorded one of them too, which adds nothing to its card.
+    expect(threadInboxFacts(shell({ asks: ["Which size?", "When?"] }, asking), nowMs)).toEqual([
       { kind: "ask", text: "Which color?" },
       { kind: "ask", text: "Which size?" },
       { kind: "ask", text: "When?" },
@@ -149,6 +150,7 @@ describe("threadInboxFacts", () => {
 describe("where a reported status puts a thread", () => {
   const woken = { ...running, latestRunRequestedAt: at(NOW) };
   const unread = { lastVisitedAt: at("2026-06-20T10:00:00.000Z") };
+  const unreadAnswer = { ...unread, latestUserAuthoredRunCompletedAt: at(EARLIER) };
   const twoWaits = { waitingFor: [...wait(EARLIER).waitingFor, ...wait(LATER).waitingFor] };
   it.each([
     ["waits, with nothing for the user", shell(wait(LATER)), true],
@@ -164,12 +166,19 @@ describe("where a reported status puts a thread", () => {
     ["waits for two things, one of them overdue", shell(twoWaits), false],
     ["waits, with a plan to approve", shell(wait(LATER), plan), false],
     ["waits, with a guest's message", shell(wait(LATER), { pendingGuestMessageCount: 1 }), false],
-    ["waits, with an answer the user hasn't read", shell(wait(LATER), unread), false],
+    ["waits, with an answer the user hasn't read", shell(wait(LATER), unreadAnswer), false],
     [
-      "waits, with unread news that answers nobody",
-      shell(wait(LATER), { ...unread, latestUserAuthoredMessageAt: null }),
-      true,
+      "waits, with an unread answer and a wake since",
+      shell(wait(LATER), {
+        ...unreadAnswer,
+        latestRunRequestedAt: at(NOW),
+        latestRunCompletedAt: at(NOW),
+      }),
+      false,
     ],
+    ["waits, with unread news that answers nobody", shell(wait(LATER), unread), true],
+    ["waits while its subagents work", shell(wait(LATER), work), true],
+    ["waits too long while its subagents work", shell(wait(EARLIER), work), false],
     [
       "has follow-ups while a linked machine works for it",
       { ...shell({ followUps: ["Tidy up"] }), remoteWorking: true },

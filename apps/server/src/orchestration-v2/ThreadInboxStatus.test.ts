@@ -164,21 +164,63 @@ it.effect("compacting the conversation answers nothing", () =>
   ),
 );
 
-it.effect("settling a thread drops its asks, so a later wake doesn't ask again", () =>
+it.effect("a snooze hides the asks it was set on, not one that joins them later", () =>
   withThread(({ set, shell }) =>
     Effect.gen(function* () {
       const threads = yield* ThreadManagementService.ThreadManagementService;
-      const settle = (id: string) =>
-        threads.dispatch({ type: "thread.settle", commandId: CommandId.make(id), threadId });
+      yield* set({ asks: ["Which order?"] });
+      yield* TestClock.adjust("1 hour");
+      yield* threads.dispatch({
+        type: "thread.snooze",
+        commandId: CommandId.make("snooze"),
+        threadId,
+        snoozedUntil: "1970-01-02T00:00:00.000Z",
+      });
+      yield* TestClock.adjust("1 hour");
+      yield* set({ asks: ["Which order?"] });
+      assert.equal((yield* shell).inboxStatus?.askedAt, "1970-01-01T00:00:00.000Z");
+      yield* set({ asks: ["Which order?", "And when?"] });
+      assert.equal((yield* shell).inboxStatus?.askedAt, "1970-01-01T02:00:00.000Z");
+      // That one woke the thread, so the age of its asks counts again.
+      yield* TestClock.adjust("1 hour");
+      yield* set({ asks: ["Which order?", "And when?", "And where?"] });
+      assert.equal((yield* shell).inboxStatus?.askedAt, "1970-01-01T02:00:00.000Z");
+    }),
+  ),
+);
+
+it.effect("undoing a settle or archive brings the asks back, but a wake doesn't", () =>
+  withThread(({ set, send, shell }) =>
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const act = (type: "settle" | "unsettle" | "archive" | "unarchive", id: string = type) => {
+        const command = { commandId: CommandId.make(id), threadId };
+        return threads.dispatch(
+          type === "unsettle"
+            ? { type: "thread.unsettle", reason: "user", ...command }
+            : { type: `thread.${type}`, ...command },
+        );
+      };
       yield* set({ asks: ["Which order?"], followUps: ["Tidy up"] });
-      yield* settle("settle-1");
       const { inboxStatus } = yield* shell;
-      assert.deepEqual([inboxStatus?.asks, inboxStatus?.followUps], [[], ["Tidy up"]]);
-      assert.isNull(inboxStatus?.askedAt);
-      // What needs no answer stays as the agent left it.
-      yield* set({});
-      yield* settle("settle-2");
-      assert.isDefined((yield* shell).inboxStatus);
+      for (const [away, back] of [
+        ["settle", "unsettle"],
+        ["archive", "unarchive"],
+      ] as const) {
+        yield* act(away);
+        yield* act(back);
+        assert.deepEqual((yield* shell).inboxStatus, inboxStatus);
+      }
+      yield* act("settle", "settle-again");
+      yield* send("a-wake", { createdBy: "agent", creationSource: "provider" });
+      const woken = yield* shell;
+      assert.isNull(woken.settledOverride);
+      assert.deepEqual(woken.inboxStatus, {
+        asks: [],
+        waitingFor: [],
+        followUps: ["Tidy up"],
+        askedAt: null,
+      });
     }),
   ),
 );

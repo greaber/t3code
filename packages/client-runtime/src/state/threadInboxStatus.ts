@@ -86,7 +86,9 @@ export function threadInboxFacts(
     thread.pendingSubagentRequest == null &&
     thread.source.suggestion == null &&
     !wantsDecision(thread);
-  return status != null && finished && facts.length === 0 ? [{ kind: "ready" }] : facts;
+  if (status != null && finished && facts.length === 0) return [{ kind: "ready" }];
+  // An agent can record the question its prompt asks.
+  return [...new Map(facts.map((fact) => [JSON.stringify(fact), fact])).values()];
 }
 
 /** Epoch ms when the user last had the thread open; null if never, undefined if its server doesn't record it. */
