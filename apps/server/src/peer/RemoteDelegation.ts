@@ -473,13 +473,6 @@ const make = Effect.gen(function* () {
       const isThere = (task: OrchestrationV2Subagent) =>
         task.remoteChild?.environmentId === environmentId &&
         task.remoteChild.threadId === sent.threadId;
-      // Some providers restart the same run. Others queue a new one and stop the old run.
-      if (sent.delivery === "restarted") {
-        const joined = parent?.subagents.find(
-          (task) => isThere(task) && task.remoteChild?.runId === sent.runId,
-        );
-        if (joined !== undefined) return { ...sent, taskId: joined.id };
-      }
       const known = parent?.subagents.find(isThere);
       // Bound as a follow-up here is: a background caller's foreground run may have ended.
       const parentRun = parent === undefined ? null : followUpOwnerRun(parent.runs);
@@ -538,7 +531,7 @@ const make = Effect.gen(function* () {
       const taskId =
         taskEvent?.event.type === "subagent.updated"
           ? taskEvent.event.payload.id
-          : // A replayed request recorded the task the first time.
+          : // Replays and restarts can join an existing task without emitting an event.
             yield* threads.getThreadRecords(parentThreadId, ["subagents"]).pipe(
               Effect.map(
                 ({ subagents }) =>

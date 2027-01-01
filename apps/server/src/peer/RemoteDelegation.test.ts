@@ -2897,7 +2897,21 @@ it.effect.each([
         expect(followUp.taskId, JSON.stringify(followUp)).toBeDefined();
         if (mode === "restart") {
           // A restart joining the same run has the same task.
-          expect((yield* send).structuredContent).toMatchObject({ taskId: followUp.taskId });
+          const joined = yield* send;
+          expect(joined.isError, JSON.stringify(joined.content)).toBe(false);
+          expect(joined.structuredContent).toMatchObject({ taskId: followUp.taskId });
+          // The original send's response can arrive after the restart's.
+          const delayed = yield* a.call("t3_thread_send", {
+            environmentId: box.environmentId,
+            threadId: delegated.remoteChild.threadId,
+            message: "Run the slow suite.",
+            clientRequestId: "original-send",
+          });
+          expect(delayed.isError, JSON.stringify(delayed.content)).toBe(false);
+          expect(delayed.structuredContent).toMatchObject({
+            delivery: "started",
+            taskId: followUp.taskId,
+          });
         }
         const tasks = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents;
         expect(tasks).toHaveLength(2);

@@ -11350,12 +11350,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const parentRun = parentProjection.runs.find(
       (candidate) => candidate.id === command.parentRunId,
     );
-    // A follow-up can queue behind a task that is still running there.
-    const followsUp = parentProjection.subagents.some(
-      (task) =>
-        task.remoteChild?.environmentId === command.remoteChild.environmentId &&
-        task.remoteChild.threadId === command.remoteChild.threadId,
-    );
+    // A send and an in-place restart can return in either order. Join the same run
+    // under the parent lock even if both callers initially saw no task for it.
+    let followsUp = false;
+    for (const { remoteChild } of parentProjection.subagents) {
+      if (
+        remoteChild?.environmentId !== command.remoteChild.environmentId ||
+        remoteChild.threadId !== command.remoteChild.threadId
+      )
+        continue;
+      if (remoteChild.runId !== undefined && remoteChild.runId === command.remoteChild.runId)
+        return;
+      followsUp = true;
+    }
     if (
       parentRun === undefined ||
       (followsUp
@@ -17898,6 +17905,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // A pending restart may already have a stop marker from another command.
           pendingRestartStop !== undefined ||
           isUnobservedAcknowledgement(command) ||
+          // A send that joined an existing remote run already has a task.
+          (command.type === "delegated_task.remote.request" &&
+            command.remoteChild.runId !== undefined) ||
           command.type === "recording.transcribed" ||
           command.type === "thread.background-work.settle" ||
           // A stale visit changes no read state.
