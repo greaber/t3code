@@ -917,7 +917,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const facts = variant === "card" ? threadInboxFacts(thread, factsClock) : [];
   const wantsAttention =
     props.need !== undefined ||
-    (thread.inboxStatus?.asks.length ?? 0) > 0 ||
+    (variant !== "slim" && (thread.inboxStatus?.asks.length ?? 0) > 0) ||
     sidebarThreadWantsAttention({ status, isUnread, isWoke });
   const shouldRecede = !wantsAttention && !props.isActive && !isSelected;
   // A card that says what the thread waits for needs no Waiting label.

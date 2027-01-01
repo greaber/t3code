@@ -59,6 +59,8 @@ private fun ThreadListRow.snoozed(now: Long, childRequest: Boolean): Boolean {
     val until = sidebar.snoozedUntil ?: return false
     if (until <= now || childRequest || sidebar.hasGuestRequest == true) return false
     val since = sidebar.snoozedAt
+    val askedAt = sidebar.inboxStatus?.askedAt
+    if (askedAt != null && (since == null || askedAt > since)) return false
     if (hasPendingRequest && (pendingRequestKind !in questionKinds ||
             since == null || sidebar.questionAt == null || sidebar.questionAt > since)
     ) return false
@@ -200,14 +202,18 @@ internal class SidebarOrder {
             val waitingForInput = childRequest || t.hasOpenRequest && !info.finishedDelegateCard(t.pendingRequestKind)
             val plan = t.planReady
             val status = info.inboxStatus
-            val waits = status?.waitingFor.orEmpty().filter { it.until > now }
+            val waits = status?.waitingFor.orEmpty()
             val active = remoteWorking || t.running
-            // Background wakes must not move a thread with follow-ups in and out of the inbox.
-            val offers = !status?.followUps.isNullOrEmpty() && !(active && t.runAnswersUser)
+            // Background wakes must not move a thread with follow-ups in and out of the inbox, and work
+            // on another machine is not this thread answering.
+            val offers = !status?.followUps.isNullOrEmpty() && !(t.running && t.runAnswersUser)
+            // An answer stays in the inbox until the user has read it.
+            val unreadAnswer = t.runAnswersUser && t.lastVisitedAt != null && (info.completedAt ?: 0L) > t.lastVisitedAt
             val working = !waitingForInput && !t.asks && !offers && when {
                 active -> true
                 t.runtime == "idle" -> !plan
-                else -> t.runtime == "completed" && waits.isNotEmpty()
+                else -> t.runtime == "completed" && waits.isNotEmpty() && waits.all { it.until > now } &&
+                    !plan && info.hasGuestRequest != true && !unreadAnswer
             }
             val prev = states[key]
             // Don't bounce into Active between a run and its immediate continuation.
@@ -242,8 +248,9 @@ internal class SidebarOrder {
                 Shelf.Offline, Shelf.Archived -> t.archivedAt ?: t.updatedAt
             }
             val listed = shelf <= Shelf.Working
-            if (listed) waits.forEach { wake = minOf(wake, it.until) }
-            val facts = if (listed) t.facts(now, remoteWorking) else emptyList()
+            if (listed) waits.forEach { if (it.until > now) wake = minOf(wake, it.until) }
+            val wantsUser = waitingForInput || plan || info.hasGuestRequest == true || suggestion != null
+            val facts = if (listed) t.facts(now, remoteWorking, wantsUser) else emptyList()
             val related = children[key].orEmpty().sortedWith(
                 compareByDescending<ThreadListRow> { it.needsAttention() }.thenByDescending { it.createdAt },
             )

@@ -12615,7 +12615,7 @@
   "3cef7762c22f5fb1": "Ukryj do zmiany stanu dostawcy",
   "77cb734ed5e6fd53": "Czeka na: {what}",
   "be421aced7da5ff1": "Po terminie: {what}",
-  "4d009a0af47e210b": "Propozycja: {what}",
+  "4d009a0af47e210b": "Dalszy krok: {what}",
   "438b6d5c96bb668f": "Czeka na {count, plural, one {{count} agenta} few {{count} agentów} many {{count} agentów} other {{count} agenta}}",
   "f8012c98c2fefaf1": "Czeka na {count, plural, one {{count} pull request} few {{count} pull requesty} many {{count} pull requestów} other {{count} pull requesta}}",
   "4f1905eade104e75": "Czeka na {agents, plural, one {{agents} agenta} few {{agents} agentów} many {{agents} agentów} other {{agents} agenta}} i {pullRequests, plural, one {{pullRequests} pull request} few {{pullRequests} pull requesty} many {{pullRequests} pull requestów} other {{pullRequests} pull requesta}}",

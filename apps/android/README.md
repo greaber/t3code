@@ -36,7 +36,7 @@ During a run, **Steer** sends instructions to that run. **Queue** saves a follow
 
 Home follows the desktop sidebar’s default order. **Needs you** comes first, with threads that have a suggested message, ask you something or wait for your answer. Open one to send, edit or dismiss the suggestion above the message box, then choose **Next** for the following thread. **Pinned** keeps your pin order. **Inbox** shows returning threads first. Expand **Working** for ongoing runs and threads that wait for something, **Snoozed** for reminders and **Settled** for finished conversations. Long-press a parent and choose **Child threads** to find delegated work, including older tasks omitted from the list.
 
-Each card says what its agent asks you, waits for and recommends as a follow-up. **Ready to settle** means the work is done and nothing is left to add. A thread that waits longer than its agent expected returns to **Inbox**, marked as overdue. **New** and a bold title mean something happened since you last opened the thread.
+Each card says what its agent asks you, waits for and recommends as a follow-up. **Ready to settle** means the work is done and nothing is left to add. A thread that waits longer than its agent expected returns to **Inbox**, marked as overdue. **New** means something happened since you last opened the thread. A bold title means the same, or that the thread needs something from you.
 
 Messages go to the current thread’s agent. For suggestions from a watcher, **Discuss with watcher** opens the watcher’s thread and quotes the suggestion in a new draft if the message box is empty. Sent and dismissed suggestions remain in the conversation with their original choices.
 

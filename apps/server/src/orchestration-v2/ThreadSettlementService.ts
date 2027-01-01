@@ -195,14 +195,7 @@ export function isAutoSettlementCandidate(
   if (thread.pendingRuntimeRequest !== null) return false;
   // Settling removes a suggestion the user has not seen yet.
   if (thread.suggestion != null) return false;
-  // It would also hide what the agent asked for or still waits for.
-  if (
-    thread.inboxStatus != null &&
-    (thread.inboxStatus.asks.length > 0 ||
-      thread.inboxStatus.waitingFor.some(({ until }) => Date.parse(until) > nowMs))
-  ) {
-    return false;
-  }
+  if (Orchestrator.inboxStatusHoldsThread(thread.inboxStatus)) return false;
   // A guest is waiting on the owner; settling would hide the Request.
   if ((thread.pendingGuestMessageCount ?? 0) > 0) return false;
   if (thread.activityRunStatus != null) return false;
@@ -225,6 +218,7 @@ export function isSnoozed(
     | "status"
     | "pendingRuntimeRequest"
     | "pendingGuestMessageCount"
+    | "inboxStatus"
   >,
   nowMs: number,
 ): boolean {
@@ -233,6 +227,8 @@ export function isSnoozed(
   // Same as the client: a waiting guest message wakes the thread, and the snooze stays stored.
   if ((thread.pendingGuestMessageCount ?? 0) > 0) return false;
   const snoozedAtMs = toMillis(thread.snoozedAt);
+  const askedAt = thread.inboxStatus?.askedAt;
+  if (askedAt != null && (snoozedAtMs === null || Date.parse(askedAt) > snoozedAtMs)) return false;
   if (
     thread.pendingRuntimeRequest !== null &&
     (thread.pendingRuntimeRequest.kind !== "user_input" ||

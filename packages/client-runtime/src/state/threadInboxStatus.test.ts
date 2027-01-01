@@ -54,6 +54,18 @@ const work = {
   ],
 } as const;
 
+const plan = { interactionMode: "plan", hasActionableProposedPlan: true } as const;
+const suggested = {
+  suggestion: {
+    id: "suggestion",
+    headline: "Merge it?",
+    reason: "Checks passed.",
+    drafts: [{ label: "Merge", text: "Merge it." }],
+    order: 1,
+    createdAt: NOW,
+  },
+};
+
 describe("threadInboxFacts", () => {
   it("lists every ask, wait and follow-up in full", () => {
     const facts = threadInboxFacts(
@@ -116,6 +128,15 @@ describe("threadInboxFacts", () => {
     expect(threadInboxFacts(shell({}, work), nowMs)).not.toContainEqual(ready[0]);
   });
 
+  it.each([
+    ["a suggestion", shell({}, suggested)],
+    ["a guest's message", shell({}, { pendingGuestMessageCount: 1 })],
+    ["a plan to approve", shell({}, plan)],
+    ["a subagent's request", { ...shell({}), pendingSubagentRequest: "approval" as const }],
+  ])("doesn't call a thread with %s ready to settle", (_, thread) => {
+    expect(threadInboxFacts(thread, nowMs)).toEqual([]);
+  });
+
   it("keeps asks and follow-ups while the agent works, but not what it waited for", () => {
     const facts = threadInboxFacts(
       shell({ asks: ["Which order?"], ...wait(LATER), followUps: ["Tidy up"] }, running),
@@ -127,6 +148,8 @@ describe("threadInboxFacts", () => {
 
 describe("where a reported status puts a thread", () => {
   const woken = { ...running, latestRunRequestedAt: at(NOW) };
+  const unread = { lastVisitedAt: at("2026-06-20T10:00:00.000Z") };
+  const twoWaits = { waitingFor: [...wait(EARLIER).waitingFor, ...wait(LATER).waitingFor] };
   it.each([
     ["waits, with nothing for the user", shell(wait(LATER)), true],
     ["waits longer than its agent expected", shell(wait(EARLIER)), false],
@@ -138,24 +161,37 @@ describe("where a reported status puts a thread", () => {
     // Otherwise every background wake would move it out of the inbox and back.
     ["has follow-ups and was woken", shell({ followUps: ["Tidy up"] }, woken), false],
     ["is ready to settle", shell({}), false],
+    ["waits for two things, one of them overdue", shell(twoWaits), false],
+    ["waits, with a plan to approve", shell(wait(LATER), plan), false],
+    ["waits, with a guest's message", shell(wait(LATER), { pendingGuestMessageCount: 1 }), false],
+    ["waits, with an answer the user hasn't read", shell(wait(LATER), unread), false],
+    [
+      "waits, with unread news that answers nobody",
+      shell(wait(LATER), { ...unread, latestUserAuthoredMessageAt: null }),
+      true,
+    ],
+    [
+      "has follow-ups while a linked machine works for it",
+      { ...shell({ followUps: ["Tidy up"] }), remoteWorking: true },
+      false,
+    ],
   ])("a thread that %s", (_, thread, working) => {
     expect(isThreadWorking(thread, nowMs)).toBe(working);
   });
 });
 
 describe("threadLastOpenedAt", () => {
-  const created = at(EARLIER);
   const opened = (openedAt: string) => ({
     opens: { openedAt: Date.parse(openedAt), score: 1, picks: [] },
   });
   it.each([
     ["was opened, then left on screen", { ...opened(NOW), lastVisitedAt: at(LATER) }, LATER],
     ["was opened after its last news", { ...opened(LATER), lastVisitedAt: at(NOW) }, LATER],
-    ["was seen before opens were recorded", { opens: null, lastVisitedAt: at(NOW) }, NOW],
-    ["an agent started", { opens: null, lastVisitedAt: at("2026-06-20T10:59:59.999Z") }, null],
+    // The first message sets this mark, so that its answer can be unread.
+    ["nobody opened, only marked as read", { opens: null, lastVisitedAt: at(NOW) }, null],
     ["nobody visited", { opens: null, lastVisitedAt: null }, null],
   ])("a thread that %s", (_, fields, expected) => {
-    expect(threadLastOpenedAt(shell(null, { createdAt: created, ...fields }))).toBe(
+    expect(threadLastOpenedAt(shell(null, fields))).toBe(
       expected === null ? null : Date.parse(expected),
     );
   });

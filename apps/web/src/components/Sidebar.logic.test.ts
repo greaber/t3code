@@ -280,9 +280,9 @@ describe("resolveSidebarThreadStatus", () => {
     expect(
       resolveSidebarThreadStatus({ ...idle, runtime: { ...limited, status: "completed" } }),
     ).toBe("ready");
-    expect(
-      sidebarThreadWantsAttention({ status: "limited", isUnread: false, isWoke: false }),
-    ).toBe(true);
+    expect(sidebarThreadWantsAttention({ status: "limited", isUnread: false, isWoke: false })).toBe(
+      true,
+    );
   });
 
   it("reports worktree setup as preparing, and failed only while the latest run failed", () => {

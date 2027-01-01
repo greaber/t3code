@@ -153,11 +153,18 @@ export function resolveSidebarRowLayout(
       if (token) place(line, token);
     }
   }
-  // Items a saved layout never mentions, such as ones added later, take their default line.
+  // Items a saved layout never mentions, such as ones added later, take their default line, right
+  // after the item they follow there if that line still has it.
   for (const line of SIDEBAR_ROW_LINES) {
+    let before: SidebarRowItemId | null = null;
     for (const value of defaults[line]) {
       const token = parseToken(value);
-      if (token && token.id !== "spacer") place(line, token);
+      if (!token || token.id === "spacer") continue;
+      const isNew = !placed.has(token.id);
+      place(line, token);
+      const index = layout[line].findIndex((candidate) => candidate.id === before);
+      if (isNew && index !== -1) layout[line].splice(index + 1, 0, ...layout[line].splice(-1));
+      before = token.id;
     }
   }
   return layout;

@@ -90,6 +90,26 @@ describe("stored thread row layouts", () => {
   });
 });
 
+it("puts an item added after a layout was saved beside its default neighbour", () => {
+  const saved = (...bottom: string[]) => ({
+    top: ["projectIcon", "projectName", "spacer", "time"],
+    middle: ["title"],
+    bottom,
+    hidden: ["branch", "terminals", "subagents", "pullRequest", "issues"],
+  });
+  const bottom = (...stored: string[]) => ids(resolveSidebarRowLayout(saved(...stored)).bottom);
+  expect(bottom("environment", "spacer", "agents")).toEqual([
+    "environment",
+    "opened",
+    "spacer",
+    "agents",
+  ]);
+  // The neighbour is elsewhere, so it goes last.
+  expect(
+    ids(resolveSidebarRowLayout({ ...saved("agents"), middle: ["title", "environment"] }).bottom),
+  ).toEqual(["agents", "opened"]);
+});
+
 // Mulberry32: seeded, so a failure reproduces from its iteration.
 function random(seed: number) {
   let state = seed >>> 0;

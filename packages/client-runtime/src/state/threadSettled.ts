@@ -78,6 +78,7 @@ export interface ThreadSnoozeShell extends QueuedThreadShell {
   readonly pendingUserInputAt?: string | null;
   readonly pendingSubagentRequest?: PendingSubagentRequest | null;
   readonly pendingGuestMessageCount?: number;
+  readonly inboxStatus?: EnvironmentThreadShell["inboxStatus"];
 }
 
 function pendingQuestionAt(shell: ThreadSnoozeShell): string | null {
@@ -104,6 +105,13 @@ export function threadRaisedHandWhileSnoozed(shell: ThreadSnoozeShell): boolean 
     (shell.snoozedAt == null ||
       questionAt == null ||
       !(Date.parse(questionAt) <= Date.parse(shell.snoozedAt)))
+  ) {
+    return true;
+  }
+  const askedAt = shell.inboxStatus?.askedAt;
+  if (
+    askedAt != null &&
+    (shell.snoozedAt == null || Date.parse(askedAt) > Date.parse(shell.snoozedAt))
   ) {
     return true;
   }

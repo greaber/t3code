@@ -12552,7 +12552,7 @@
   "3cef7762c22f5fb1": "제공자 상태가 바뀔 때까지 닫기",
   "77cb734ed5e6fd53": "대기 중: {what}",
   "be421aced7da5ff1": "지연됨: {what}",
-  "4d009a0af47e210b": "제안: {what}",
+  "4d009a0af47e210b": "후속 작업: {what}",
   "438b6d5c96bb668f": "{count, plural, other {에이전트 {count}개 대기 중}}",
   "f8012c98c2fefaf1": "{count, plural, other {풀 리퀘스트 {count}개 대기 중}}",
   "4f1905eade104e75": "{agents, plural, other {에이전트 {agents}개}}, {pullRequests, plural, other {풀 리퀘스트 {pullRequests}개}} 대기 중",

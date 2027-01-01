@@ -2523,7 +2523,9 @@ const matches = (expected: unknown, actual: unknown): boolean => {
 /** Recording what the inbox row says is part of ending a turn, and so is loading the tool for it. */
 const setsInboxRow = (call: Pick<Call, "tool" | "input">) =>
   call.tool === "t3_inbox_status" ||
-  (call.tool === "ToolSearch" && valueText(call.input).includes("t3_inbox_status"));
+  (call.tool === "ToolSearch" &&
+    isRecord(call.input) &&
+    /^(?:select:)?(?:mcp__t3-code__)?t3_inbox_status$/.test(valueText(call.input.query)));
 
 const matchesEach = (
   expected: ReadonlyArray<unknown>,

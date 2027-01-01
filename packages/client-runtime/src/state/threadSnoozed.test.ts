@@ -257,6 +257,17 @@ describe("threadRaisedHandWhileSnoozed", () => {
       ),
     ).toBe(true);
   });
+
+  it.each([
+    ["made since", "2026-04-10T10:00:00.000Z", true],
+    ["the user snoozed", "2026-04-10T08:00:00.000Z", false],
+  ])("for an ask %s is %s", (_, askedAt, raised) => {
+    const shell = {
+      ...makeShell({ snoozedUntil: FUTURE_WAKE }),
+      inboxStatus: { asks: ["Which order?"], waitingFor: [], followUps: [], askedAt },
+    };
+    expect(threadRaisedHandWhileSnoozed(shell)).toBe(raised);
+  });
 });
 
 describe("canSnooze", () => {

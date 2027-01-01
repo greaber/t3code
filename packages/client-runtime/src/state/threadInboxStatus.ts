@@ -15,21 +15,37 @@ export type ThreadInboxFact =
 
 const MAX_NAMED_TASKS = 3;
 
-export const hasOpenWait = (
-  status: OrchestrationV2InboxStatus | null | undefined,
-  nowMs: number,
-): boolean => status?.waitingFor.some(({ until }) => Date.parse(until) > nowMs) ?? false;
+/** When the first thing a thread waits for is overdue; null when it reported no wait. */
+export const overdueAt = (status: OrchestrationV2InboxStatus | null | undefined): number | null =>
+  status == null || status.waitingFor.length === 0
+    ? null
+    : Math.min(...status.waitingFor.map(({ until }) => Date.parse(until)));
+
+/** A plan to approve or a guest's message: things for the user that the agent doesn't report. */
+export const wantsDecision = (
+  thread: Pick<
+    EnvironmentThreadShell,
+    "hasActionableProposedPlan" | "interactionMode" | "pendingGuestMessageCount"
+  >,
+): boolean =>
+  (thread.pendingGuestMessageCount ?? 0) > 0 ||
+  (thread.interactionMode === "plan" && thread.hasActionableProposedPlan);
 
 type InboxFactsInput = Pick<
   EnvironmentThreadShell,
+  | "hasActionableProposedPlan"
   | "hasPendingApprovals"
   | "hasPendingUserInput"
   | "inboxStatus"
+  | "interactionMode"
   | "latestRun"
   | "pendingBackgroundTasks"
+  | "pendingGuestMessageCount"
   | "pendingQuestions"
+  | "pendingSubagentRequest"
   | "remoteWorking"
   | "runtime"
+  | "source"
 >;
 
 /** What the thread wants from the user and waits for: the agent's own words, plus the work T3 Code can see. */
@@ -66,19 +82,21 @@ export function threadInboxFacts(
     thread.runtime?.status !== "idle" &&
     thread.latestRun?.status === "completed" &&
     !thread.hasPendingApprovals &&
-    !thread.hasPendingUserInput;
+    !thread.hasPendingUserInput &&
+    thread.pendingSubagentRequest == null &&
+    thread.source.suggestion == null &&
+    !wantsDecision(thread);
   return status != null && finished && facts.length === 0 ? [{ kind: "ready" }] : facts;
 }
 
 /** Epoch ms when the user last had the thread open; null if never, undefined if its server doesn't record it. */
 export function threadLastOpenedAt(
-  thread: Pick<EnvironmentThreadShell, "createdAt" | "lastVisitedAt" | "opens">,
+  thread: Pick<EnvironmentThreadShell, "lastVisitedAt" | "opens">,
 ): number | null | undefined {
   if (thread.lastVisitedAt === undefined) return undefined;
-  const visitedMs = thread.lastVisitedAt === null ? Number.NaN : Date.parse(thread.lastVisitedAt);
-  // An agent's new thread starts with a visit just before its creation, which nobody made.
-  const visited = visitedMs > Date.parse(thread.createdAt) ? visitedMs : null;
-  const opened = thread.opens?.openedAt ?? null;
+  // Without an open, the visit is only the mark that tells read from unread, which nobody made.
+  if (thread.opens == null) return null;
   // Staying on a thread moves only the visit.
-  return opened === null ? visited : Math.max(opened, visited ?? opened);
+  const visitedAt = thread.lastVisitedAt === null ? 0 : Date.parse(thread.lastVisitedAt);
+  return Math.max(thread.opens.openedAt, visitedAt || 0);
 }

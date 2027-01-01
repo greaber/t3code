@@ -21,11 +21,14 @@ data class InboxStatus(
 @Serializable
 data class HeldWork(val agents: Int = 0, val pullRequests: Int = 0, val tasks: List<String> = emptyList())
 
+/** Ignores fields a newer build stored, so a downgrade can still read the list. */
+private val storedJson = Json { ignoreUnknownKeys = true }
+
 class InboxConverters {
-    @TypeConverter fun encode(value: InboxStatus): String = Json.encodeToString(value)
-    @TypeConverter fun decode(value: String): InboxStatus = Json.decodeFromString(value)
-    @TypeConverter fun encodeHeld(value: HeldWork): String = Json.encodeToString(value)
-    @TypeConverter fun decodeHeld(value: String): HeldWork = Json.decodeFromString(value)
-    @TypeConverter fun encodeLines(value: List<String>): String = Json.encodeToString(value)
-    @TypeConverter fun decodeLines(value: String): List<String> = Json.decodeFromString(value)
+    @TypeConverter fun encode(value: InboxStatus): String = storedJson.encodeToString(value)
+    @TypeConverter fun decode(value: String): InboxStatus = storedJson.decodeFromString(value)
+    @TypeConverter fun encodeHeld(value: HeldWork): String = storedJson.encodeToString(value)
+    @TypeConverter fun decodeHeld(value: String): HeldWork = storedJson.decodeFromString(value)
+    @TypeConverter fun encodeLines(value: List<String>): String = storedJson.encodeToString(value)
+    @TypeConverter fun decodeLines(value: String): List<String> = storedJson.decodeFromString(value)
 }

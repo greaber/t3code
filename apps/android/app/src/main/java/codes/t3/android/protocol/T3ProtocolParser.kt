@@ -648,11 +648,10 @@ object T3ProtocolParser {
                 agents.size, watches.size, commands.map { it.string("description").orEmpty().trim() },
             ),
             lastOpenedAt = if ("lastVisitedAt" !in obj) null else {
-                // An agent's new thread starts with a visit just before its creation, which nobody made.
-                val visited = time("lastVisitedAt")?.takeIf { it > parseIsoToEpochMs(obj.string("createdAt")) }
+                // Without an open, the visit is only the mark that tells read from unread, which nobody made.
+                val opened = ((obj["opens"] as? JsonObject)?.get("openedAt") as? JsonPrimitive)?.doubleOrNull?.toLong()
                 // Staying on a thread moves only the visit.
-                val opened = (obj["opens"] as? JsonObject)?.get("openedAt") as? JsonPrimitive
-                maxOf(visited ?: 0L, opened?.doubleOrNull?.toLong() ?: 0L)
+                if (opened == null) 0L else maxOf(opened, time("lastVisitedAt") ?: 0L)
             },
         )
     }

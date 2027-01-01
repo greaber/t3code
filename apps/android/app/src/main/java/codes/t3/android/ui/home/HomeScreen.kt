@@ -659,7 +659,7 @@ internal fun ThreadRowCard(
         else -> null
     }
     val wantsAttention = row.shelf != Shelf.Offline &&
-        (attention || row.shelf == Shelf.NeedsYou || thread.asks || failed || woke || row.unread)
+        (attention || row.shelf == Shelf.NeedsYou || failed || woke || row.unread && row.shelf <= Shelf.Working)
     val borderColor = when {
         attention || row.asks -> T3Colors.Warning.copy(alpha = 0.65f)
         isLive -> T3Colors.Accent.copy(alpha = 0.45f)
@@ -756,7 +756,7 @@ internal fun ThreadRowCard(
                             modifier = Modifier.size(13.dp),
                         )
                     }
-                    if (status == null && row.unread) {
+                    if (status == null && row.unread && row.shelf <= Shelf.Working) {
                         Text("New", style = MaterialTheme.typography.labelSmall, color = T3Colors.Info)
                     }
                     Text(

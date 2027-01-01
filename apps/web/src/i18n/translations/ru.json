@@ -12606,7 +12606,7 @@
   "3cef7762c22f5fb1": "Скрыть до изменения статуса провайдера",
   "77cb734ed5e6fd53": "Ожидает: {what}",
   "be421aced7da5ff1": "Срок прошёл: {what}",
-  "4d009a0af47e210b": "Предложение: {what}",
+  "4d009a0af47e210b": "Необязательная задача: {what}",
   "438b6d5c96bb668f": "Ожидает {count, plural, one {{count} агента} few {{count} агентов} many {{count} агентов} other {{count} агента}}",
   "f8012c98c2fefaf1": "Ожидает {count, plural, one {{count} пул-реквест} few {{count} пул-реквеста} many {{count} пул-реквестов} other {{count} пул-реквеста}}",
   "4f1905eade104e75": "Ожидает {agents, plural, one {{agents} агента} few {{agents} агентов} many {{agents} агентов} other {{agents} агента}} и {pullRequests, plural, one {{pullRequests} пул-реквест} few {{pullRequests} пул-реквеста} many {{pullRequests} пул-реквестов} other {{pullRequests} пул-реквеста}}",

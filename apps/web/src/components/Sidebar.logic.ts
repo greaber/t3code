@@ -972,6 +972,7 @@ export function sidebarThreadWantsAttention(input: {
   isWoke: boolean;
 }): boolean {
   switch (input.status) {
+    case "approval":
     case "input":
     case "request":
     case "failed":

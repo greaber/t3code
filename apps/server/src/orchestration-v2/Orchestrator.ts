@@ -957,13 +957,24 @@ function askedForLinkedMachine(
   return hint !== "" && hint === normalize(linked.hint) && hint === normalize(linked.linkedLabel);
 }
 
+type InboxStatus = OrchestrationV2AppThread["inboxStatus"];
+
+/** Settling on its own would hide what the agent asked for, or a wait the user must hear about once overdue. */
+export const inboxStatusHoldsThread = (status: InboxStatus): boolean =>
+  status != null && status.asks.length + status.waitingFor.length > 0;
+
+function inboxStatusWithoutAsks(status: InboxStatus): InboxStatus {
+  if (status == null || status.asks.length === 0) return status;
+  return status.waitingFor.length + status.followUps.length === 0
+    ? null
+    : { ...status, asks: [], askedAt: null };
+}
+
 /** A message from the user answers the agent's asks and reopens work the agent called done. */
-function inboxStatusAfterUserMessage(
-  status: OrchestrationV2AppThread["inboxStatus"],
-): OrchestrationV2AppThread["inboxStatus"] {
-  if (status == null) return status;
-  if (status.waitingFor.length === 0 && status.followUps.length === 0) return null;
-  return status.asks.length === 0 ? status : { ...status, asks: [], askedAt: null };
+function inboxStatusAfterUserMessage(status: InboxStatus): InboxStatus {
+  return status != null && status.waitingFor.length + status.followUps.length === 0
+    ? null
+    : inboxStatusWithoutAsks(status);
 }
 
 // A workspace change detaches the session, which can settle the calling run at once. Queuing its
@@ -5492,6 +5503,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...thread,
             archivedAt: now,
             suggestion: null,
+            inboxStatus: inboxStatusWithoutAsks(thread.inboxStatus),
             titleRegeneration: null,
             guestShare: null,
             pullRequests: thread.pullRequests?.map((link) => withPullRequestWatch(link, undefined)),
@@ -5514,6 +5526,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             snoozedUntil: null,
             snoozedAt: null,
             suggestion: null,
+            // Settling a thread is the user's answer. A later wake must not ask again.
+            inboxStatus: inboxStatusWithoutAsks(thread.inboxStatus),
             updatedAt:
               alreadySettled && thread.snoozedUntil == null && thread.snoozedAt == null
                 ? thread.updatedAt
@@ -17287,6 +17301,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         if (
           thread.settledOverride !== null ||
           thread.suggestion != null ||
+          inboxStatusHoldsThread(thread.inboxStatus) ||
           DateTime.toEpochMillis(thread.updatedAt) > DateTime.toEpochMillis(command.snapshotAt)
         ) {
           return yield* new OrchestratorDispatchError({
@@ -17498,7 +17513,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const writtenByUser =
           command.createdBy === "user" &&
           command.scheduledTaskId === undefined &&
-          command.idleCompaction === undefined;
+          command.idleCompaction === undefined &&
+          !isNativeMaintenanceCommand(command);
         const inboxStatus = writtenByUser
           ? inboxStatusAfterUserMessage(thread.inboxStatus)
           : thread.inboxStatus;

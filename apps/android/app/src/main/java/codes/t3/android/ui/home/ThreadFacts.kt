@@ -12,7 +12,7 @@ private const val MAX_NAMED_TASKS = 3
 private fun count(n: Int, noun: String) = if (n == 1) "1 $noun" else "$n ${noun}s"
 
 /** What the thread wants from the user and waits for. Mirrors client-runtime's threadInboxFacts. */
-internal fun ThreadListRow.facts(now: Long, remoteWorking: Boolean): List<ThreadFact> {
+internal fun ThreadListRow.facts(now: Long, remoteWorking: Boolean, wantsUser: Boolean): List<ThreadFact> {
     val status = sidebar.inboxStatus
     val active = running || remoteWorking
     val facts = buildList {
@@ -38,7 +38,7 @@ internal fun ThreadListRow.facts(now: Long, remoteWorking: Boolean): List<Thread
         }
         status?.followUps?.forEach { add(ThreadFact(ThreadFact.Kind.FollowUp, "Follow-up: $it")) }
     }
-    val finished = !active && runtime == "completed" && !hasOpenRequest
+    val finished = !active && runtime == "completed" && !wantsUser
     return if (status != null && finished && facts.isEmpty()) {
         listOf(ThreadFact(ThreadFact.Kind.Ready, "Ready to settle"))
     } else facts

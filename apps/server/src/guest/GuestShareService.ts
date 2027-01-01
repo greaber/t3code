@@ -218,7 +218,9 @@ const threadOf = (event: OrchestrationV2DomainEvent): OrchestrationV2AppThread |
 };
 
 const guestVisibleItem = (item: OrchestrationV2TurnItem) =>
-  item.type !== "system_notice" || item.suggestionHistory === undefined;
+  item.type === "dynamic_tool"
+    ? item.toolName?.endsWith("t3_inbox_status") !== true
+    : item.type !== "system_notice" || item.suggestionHistory === undefined;
 
 /** The owner's suggestion and inbox status are about the owner, so a guest gets neither. */
 const withoutOwnerNotes = <T extends OrchestrationV2DomainEvent>(event: T): T =>

@@ -79,6 +79,41 @@ describe("createInboxReturnTracker", () => {
     unsubscribe();
   });
 
+  it("returns a waiting thread when its wait runs out, without another shell event", () => {
+    const tracker = createInboxReturnTracker();
+    const notify = vi.fn();
+    const unsubscribe = tracker.subscribe(notify);
+    const waiting = {
+      ...thread("a", false),
+      latestRun: {
+        runId: RunId.make("waits"),
+        status: "completed" as const,
+        requestedAt: "1970-01-01T00:00:02.000Z",
+        startedAt: "1970-01-01T00:00:02.000Z",
+        completedAt: "1970-01-01T00:00:09.000Z",
+        assistantMessageId: null,
+      },
+      inboxStatus: {
+        asks: [],
+        waitingFor: [{ what: "the fix", until: "1970-01-01T00:10:00.000Z" }],
+        followUps: [],
+        askedAt: null,
+      },
+    };
+    expect(tracker.observe([waiting]).isWorking(waiting)).toBe(true);
+    vi.advanceTimersByTime(589_999);
+    expect(notify).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(notify).toHaveBeenCalledTimes(1);
+    // What it waited for may arrive just then, so it gets the usual grace.
+    tracker.observe([waiting]);
+    vi.advanceTimersByTime(2_000);
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(tracker.observe([waiting]).isWorking(waiting)).toBe(false);
+    expect(tracker.returnedAt(waiting)).toBe(602_000);
+    unsubscribe();
+  });
+
   it("moves a thread whose run ended long ago at once, as after a reconnect", () => {
     const tracker = createInboxReturnTracker();
     const finished = {

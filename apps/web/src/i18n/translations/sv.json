@@ -12614,7 +12614,7 @@
   "3cef7762c22f5fb1": "Stäng tills leverantörsstatusen ändras",
   "77cb734ed5e6fd53": "Väntar på: {what}",
   "be421aced7da5ff1": "Försenad: {what}",
-  "4d009a0af47e210b": "Förslag: {what}",
+  "4d009a0af47e210b": "Uppföljning: {what}",
   "438b6d5c96bb668f": "Väntar på {count, plural, one {{count} agent} other {{count} agenter}}",
   "f8012c98c2fefaf1": "Väntar på {count, plural, one {{count} pull request} other {{count} pull requests}}",
   "4f1905eade104e75": "Väntar på {agents, plural, one {{agents} agent} other {{agents} agenter}} och {pullRequests, plural, one {{pullRequests} pull request} other {{pullRequests} pull requests}}",

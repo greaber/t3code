@@ -484,18 +484,17 @@ class ProtocolTests {
         )
     }
 
-    @Test fun lastOpenedIsTheLaterOfAnOpenAndAVisitSomebodyMade() {
+    @Test fun lastOpenedNeedsAnOpenAndThenFollowsTheVisit() {
         fun opened(fields: String) = T3ProtocolParser.parseThreadShell(
             json.parseToJsonElement("""{"id":"t","createdAt":"1970-01-01T00:00:05.000Z"$fields}""").jsonObject,
         )!!.sidebar.lastOpenedAt
         fun visited(second: Int) = ""","lastVisitedAt":"1970-01-01T00:00:0$second.000Z""""
         assertEquals("the server doesn't record visits", null, opened(""))
         assertEquals("never", 0L, opened(""","lastVisitedAt":null"""))
-        assertEquals("the visit an agent's new thread starts with", 0L, opened(visited(4)))
-        assertEquals(6_000L, opened(visited(6)))
+        assertEquals("only a read mark, which nobody made", 0L, opened(visited(6)))
         assertEquals(6_000L, opened("""${visited(4)},"opens":{"openedAt":6000,"score":1,"picks":[]}"""))
         assertEquals(8_000L, opened("""${visited(8)},"opens":{"openedAt":6000,"score":1,"picks":[]}"""))
-        assertEquals(8_000L, opened("""${visited(8)},"opens":null"""))
+        assertEquals(0L, opened("""${visited(8)},"opens":null"""))
     }
 
     @Test

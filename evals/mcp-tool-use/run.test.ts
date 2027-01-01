@@ -497,9 +497,43 @@ it("lets a turn end after a tool with the inbox row recorded, but with no other 
   const load = ["ToolSearch", { query: "select:mcp__t3-code__t3_inbox_status" }] as const;
   const row = ["t3_inbox_status", { asks: [], waitingFor: [], followUps: [] }] as const;
   assert.deepEqual(failed(expect, run(["delegate_task", {}], load, row)), []);
-  assert.deepEqual(failed(expect, run(["delegate_task", {}], ["task_status", {}], row)), [
-    "endsTurnAfter delegate_task",
-  ]);
+  const mixed = ["ToolSearch", { query: "select:t3_inbox_status,t3_thread_read" }] as const;
+  for (const other of [["task_status", {}] as const, mixed]) {
+    assert.deepEqual(failed(expect, run(["delegate_task", {}], other, row)), [
+      "endsTurnAfter delegate_task",
+    ]);
+  }
+});
+
+it("tells an inbox row with something on it from an empty one", () => {
+  const cases = new Map(
+    NodeFS.readFileSync(new URL("./cases/inbox-status.ndjson", import.meta.url), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .map((testCase) => [testCase.id, testCase.expect]),
+  );
+  const passes = (id: string, lists: Record<string, unknown>) =>
+    failed(cases.get(id), {
+      calls: [
+        {
+          step: 0,
+          tool: "t3_inbox_status",
+          input: { asks: [], waitingFor: [], followUps: [], ...lists },
+        },
+      ],
+      text: "",
+      stopReason: "end_turn",
+    }).length === 0;
+  assert.isFalse(passes("inbox-asks-in-reply", {}));
+  assert.isTrue(passes("inbox-asks-in-reply", { asks: ["Which order?"] }));
+  assert.isFalse(passes("inbox-waits-for-another-thread", {}));
+  assert.isTrue(
+    passes("inbox-waits-for-another-thread", { waitingFor: [{ what: "a commit", hours: 2 }] }),
+  );
+  assert.isTrue(passes("inbox-finished", {}));
+  assert.isFalse(passes("inbox-finished", { followUps: ["Tidy up"] }));
+  assert.isTrue(passes("inbox-plain-answer", {}));
 });
 
 it("grades a page passed by path on the file the agent last wrote there", () => {

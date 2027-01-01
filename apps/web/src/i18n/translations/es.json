@@ -12601,7 +12601,7 @@
   "3cef7762c22f5fb1": "Descartar hasta que cambie el estado del proveedor",
   "77cb734ed5e6fd53": "Esperando: {what}",
   "be421aced7da5ff1": "Con retraso: {what}",
-  "4d009a0af47e210b": "Sugerencia: {what}",
+  "4d009a0af47e210b": "Tarea opcional: {what}",
   "438b6d5c96bb668f": "Esperando a {count, plural, one {{count} agente} other {{count} agentes}}",
   "f8012c98c2fefaf1": "Esperando {count, plural, one {{count} pull request} other {{count} pull requests}}",
   "4f1905eade104e75": "Esperando a {agents, plural, one {{agents} agente} other {{agents} agentes}} y {pullRequests, plural, one {{pullRequests} pull request} other {{pullRequests} pull requests}}",

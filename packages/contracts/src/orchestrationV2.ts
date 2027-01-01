@@ -567,18 +567,17 @@ export const OrchestrationV2ThreadSuggestion = Schema.Struct({
 });
 export type OrchestrationV2ThreadSuggestion = typeof OrchestrationV2ThreadSuggestion.Type;
 
-const InboxStatusLine = TrimmedNonEmptyString.check(Schema.isMaxLength(200));
-
-/** What a thread's agent says it wants from the user or waits for. Its row in the thread list shows this. */
+/**
+ * What a thread's agent says it wants from the user or waits for. Its row in the thread list shows this.
+ * The tool that records it limits the lines; readers don't, so a limit can change.
+ */
 export const OrchestrationV2InboxStatus = Schema.Struct({
   /** Answers, decisions or actions only the user can give. A message from the user clears them. */
-  asks: Schema.Array(InboxStatusLine).check(Schema.isMaxLength(5)),
+  asks: Schema.Array(Schema.String),
   /** Waits T3 Code cannot see. After `until` the thread returns to the inbox, so none gets lost. */
-  waitingFor: Schema.Array(Schema.Struct({ what: InboxStatusLine, until: IsoDateTime })).check(
-    Schema.isMaxLength(5),
-  ),
+  waitingFor: Schema.Array(Schema.Struct({ what: Schema.String, until: IsoDateTime })),
   /** With nothing in any list, the work is done and the thread is ready to settle. */
-  followUps: Schema.Array(InboxStatusLine).check(Schema.isMaxLength(5)),
+  followUps: Schema.Array(Schema.String),
   /** When the oldest unanswered ask was made; null without one. */
   askedAt: Schema.NullOr(IsoDateTime),
 });

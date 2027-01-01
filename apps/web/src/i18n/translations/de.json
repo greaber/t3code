@@ -12608,7 +12608,7 @@
   "3cef7762c22f5fb1": "Ausblenden, bis sich der Anbieterstatus ändert",
   "77cb734ed5e6fd53": "Wartet auf: {what}",
   "be421aced7da5ff1": "Überfällig: {what}",
-  "4d009a0af47e210b": "Vorschlag: {what}",
+  "4d009a0af47e210b": "Folgeaufgabe: {what}",
   "438b6d5c96bb668f": "Wartet auf {count, plural, one {{count} Agenten} other {{count} Agenten}}",
   "f8012c98c2fefaf1": "Wartet auf {count, plural, one {{count} Pull Request} other {{count} Pull Requests}}",
   "4f1905eade104e75": "Wartet auf {agents, plural, one {{agents} Agenten} other {{agents} Agenten}} und {pullRequests, plural, one {{pullRequests} Pull Request} other {{pullRequests} Pull Requests}}",

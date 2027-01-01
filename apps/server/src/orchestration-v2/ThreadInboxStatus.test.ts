@@ -30,8 +30,11 @@ const withThread = <E, R>(
   test: (ctx: {
     readonly set: (
       input: Partial<ThreadInboxStatusInput>,
-      id?: ThreadId,
-    ) => Effect.Effect<void, unknown, ThreadManagementService.ThreadManagementService>;
+    ) => Effect.Effect<
+      void,
+      Effect.Error<ReturnType<typeof setThreadInboxStatus>>,
+      ThreadManagementService.ThreadManagementService
+    >;
     readonly send: (id: string, fields?: Partial<Message>) => Effect.Effect<void>;
     readonly shell: Effect.Effect<
       NonNullable<
@@ -76,10 +79,13 @@ const withThread = <E, R>(
         creationSource: "web",
       });
       yield* test({
-        set: (input, id = threadId) =>
-          setThreadInboxStatus(id, { asks: [], waitingFor: [], followUps: [], ...input }).pipe(
-            Effect.provide(NodeCrypto.layer),
-          ),
+        set: (input) =>
+          setThreadInboxStatus(threadId, {
+            asks: [],
+            waitingFor: [],
+            followUps: [],
+            ...input,
+          }).pipe(Effect.provide(NodeCrypto.layer)),
         send: (id, fields = {}) =>
           threads
             .dispatch({
@@ -144,6 +150,35 @@ it.effect("only a message from the user answers the asks", () =>
         followUps: ["Tidy up"],
         askedAt: null,
       });
+    }),
+  ),
+);
+
+it.effect("compacting the conversation answers nothing", () =>
+  withThread(({ set, send, shell }) =>
+    Effect.gen(function* () {
+      yield* set({ asks: ["Which order?"] });
+      yield* send("compact", { text: "/compact" });
+      assert.deepEqual((yield* shell).inboxStatus?.asks, ["Which order?"]);
+    }),
+  ),
+);
+
+it.effect("settling a thread drops its asks, so a later wake doesn't ask again", () =>
+  withThread(({ set, shell }) =>
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const settle = (id: string) =>
+        threads.dispatch({ type: "thread.settle", commandId: CommandId.make(id), threadId });
+      yield* set({ asks: ["Which order?"], followUps: ["Tidy up"] });
+      yield* settle("settle-1");
+      const { inboxStatus } = yield* shell;
+      assert.deepEqual([inboxStatus?.asks, inboxStatus?.followUps], [[], ["Tidy up"]]);
+      assert.isNull(inboxStatus?.askedAt);
+      // What needs no answer stays as the agent left it.
+      yield* set({});
+      yield* settle("settle-2");
+      assert.isDefined((yield* shell).inboxStatus);
     }),
   ),
 );

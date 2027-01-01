@@ -81,12 +81,13 @@ export function SidebarThreadFacts(props: { facts: ReadonlyArray<ThreadInboxFact
   const messages = useMessages();
   return (
     <ul className="mt-0.5 flex flex-col gap-0.5" data-testid="sidebar-thread-facts">
-      {props.facts.map((fact) => {
+      {props.facts.map((fact, index) => {
         const { icon: Icon, className } = FACT_LOOKS[fact.kind];
         const text = inboxFactText(fact, messages);
         return (
           <li
-            key={`${fact.kind}:${text}`}
+            // Two facts can read the same, such as a question prompt the agent also recorded.
+            key={`${index}:${text}`}
             className={cn("flex min-w-0 gap-1.5 text-xs", className)}
           >
             <Icon aria-hidden className="mt-px size-3.5 shrink-0" />

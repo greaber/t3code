@@ -106,9 +106,8 @@ class ThreadFactsTest {
         val other = row.copy(threadId = "other", sidebar = SidebarInfo(completedAt = 60_000))
         fun shelf(now: Long) = arrange(waiting, other, now = now).let { it.listed.map { row -> row.shelf to row.thread.threadId } to it.nextChange }
         assertEquals(listOf(Shelf.Active to "other", Shelf.Working to "root") to 50_000L, shelf(1_000))
-        assertEquals("one wait left", listOf(Shelf.Active to "other", Shelf.Working to "root") to 90_000L, shelf(50_000))
-        assertEquals("grace for a continuation", Shelf.Working to "root", shelf(90_000).first.last())
-        assertEquals(listOf(Shelf.Active to "root", Shelf.Active to "other") to null, shelf(92_000))
+        assertEquals("grace for a continuation", Shelf.Working to "root", shelf(50_000).first.last())
+        assertEquals("the first one overdue is enough", listOf(Shelf.Active to "other", Shelf.Active to "root") to 90_000L, shelf(52_000))
         assertEquals(listOf("Overdue: its turn", "Overdue: a fix"), lines(waiting, now = 92_000))
         assertEquals("a pinned card turns overdue on time", 50_000L, arrange(waiting.copy(pinnedAt = 5)).nextChange)
         assertEquals("a failed thread comes back", Shelf.Active, SidebarOrder()
@@ -124,6 +123,26 @@ class ThreadFactsTest {
         assertEquals(Shelf.Working, shelf(running.says(offer, sentAt = 500, requestedAt = 500)))
         assertEquals("a wake", Shelf.Active, shelf(running.says(offer, sentAt = 400, requestedAt = 500)))
         assertEquals("another agent's message", Shelf.Active, shelf(running.says(offer, requestedAt = 500)))
+    }
+
+    @Test fun aWaitHidesNothingMeantForTheUser() {
+        val wait = InboxStatus(waitingFor = listOf(InboxStatus.Wait("a fix", 50_000)))
+        fun shelf(thread: ThreadListRow) = SidebarOrder().arrange(listOf(thread), routes, routes.activeIds, 1_000).listed.single().shelf
+        fun info(edit: SidebarInfo.() -> SidebarInfo) = row.copy(lastVisitedAt = 100, sidebar = SidebarInfo(inboxStatus = wait, completedAt = 200).edit())
+        assertEquals(Shelf.Working, shelf(info { this }))
+        assertEquals("a guest's message", Shelf.Active, shelf(info { copy(hasGuestRequest = true) }))
+        assertEquals("a plan", Shelf.Active, shelf(info { this }.copy(interactionMode = "plan", hasActionablePlan = true)))
+        val answered = info { copy(sentAt = 150, requestedAt = 150) }
+        assertEquals("an answer not read yet", Shelf.Active, shelf(answered))
+        assertEquals(Shelf.Working, shelf(answered.copy(lastVisitedAt = 200)))
+        assertEquals("a new ask ends a snooze", Shelf.NeedsYou, shelf(row.copy(sidebar = SidebarInfo(
+            inboxStatus = InboxStatus(asks = listOf("Which one?"), askedAt = 950), snoozedAt = 900, snoozedUntil = 2_000))))
+    }
+
+    @Test fun nothingIsReadyToSettleWhileItWantsTheUser() {
+        val done = row.says(InboxStatus())
+        assertEquals(emptyList<String>(), lines(done.copy(sidebar = done.sidebar.copy(hasGuestRequest = true))))
+        assertEquals(emptyList<String>(), lines(done.copy(interactionMode = "plan", hasActionablePlan = true)))
     }
 
     @Test fun newsIsAnyRunThatEndedSinceTheLastVisitUnlessItWasStopped() {

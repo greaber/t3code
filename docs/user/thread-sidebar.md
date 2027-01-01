@@ -40,13 +40,13 @@ When a thread no longer needs you, **Next** offers the one at the top of the lis
 On web, desktop and native Android, a card says what its thread wants from you and waits for, so you can often skip opening it:
 
 - **A question**, or something only you can do. Sending any message in the thread clears it. If you answered only part of it, the agent asks for the rest again.
-- **Waiting for** what has to happen before the agent carries on by itself. If that takes longer than the agent expected, the card says **Overdue** and the thread returns to **Inbox**.
+- **Waiting for** what has to happen before the agent carries on by itself. If that takes longer than the agent expected, the card says **Overdue** and the thread returns to **Inbox**. An answer you haven't read stays in **Inbox** too.
 - **Follow-up**: an optional next step the agent recommends.
 - **Ready to settle**: everything you asked for is done, and the agent has nothing to add.
 
 Agents record these themselves, so a card can be wrong or say nothing. Threads from before this feature fill in on their next turn. T3 Code adds the subagents, pull requests and background tasks it can see.
 
-A bold title and **New** mean something happened that you haven't read. Each card also shows when something last happened in the thread and, on web, desktop and native Android, when you last opened it. Hide or move **Last opened** in **Settings → Appearance** with the other card items.
+**New** means something happened that you haven't read. A bold title means the same, or that the thread needs something from you. Each card also shows when something last happened in the thread and when you last opened it. On web and desktop, you can hide or move **Last opened** in **Settings → Appearance** with the other card items. The compact rows of **Boring sidebar (group by project)** don't show what a thread asks or waits for.
 
 ## Sidebar layout and organization
 

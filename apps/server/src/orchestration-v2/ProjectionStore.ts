@@ -1942,7 +1942,8 @@ function buildVisibleTurnItems(input: {
   );
 }
 
-const MAX_SHELL_QUESTION_LENGTH = 300;
+// Long enough for any question a person would write, short enough for a thread list.
+const MAX_SHELL_QUESTION_LENGTH = 1_000;
 
 function pendingRuntimeRequestSummary(
   request: OrchestrationV2ThreadProjection["runtimeRequests"][number] | null,
@@ -9433,12 +9434,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 LIMIT 1
               ) AS pending_request_payload_json,
               (
-                SELECT item.payload_json
+                SELECT question.payload_json
                 FROM orchestration_v2_projection_runtime_requests request
-                JOIN orchestration_v2_projection_turn_items item
-                  ON item.node_id = request.node_id
-                  AND item.type = 'user_input_request'
-                  AND json_extract(item.payload_json, '$.requestId') = request.runtime_request_id
+                JOIN orchestration_v2_projection_turn_items question
+                  ON question.node_id = request.node_id
+                  AND question.type = 'user_input_request'
+                  AND json_extract(question.payload_json, '$.requestId') = request.runtime_request_id
                 WHERE request.thread_id = t.thread_id
                   AND request.status = 'pending' AND request.kind = 'user_input'
                 ORDER BY request.created_at DESC, request.runtime_request_id DESC

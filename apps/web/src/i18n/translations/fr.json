@@ -12606,7 +12606,7 @@
   "3cef7762c22f5fb1": "Ignorer jusqu’au prochain changement de statut du fournisseur",
   "77cb734ed5e6fd53": "En attente de : {what}",
   "be421aced7da5ff1": "En retard : {what}",
-  "4d009a0af47e210b": "Suggestion : {what}",
+  "4d009a0af47e210b": "Suite possible : {what}",
   "438b6d5c96bb668f": "En attente de {count, plural, one {{count} agent} other {{count} agents}}",
   "f8012c98c2fefaf1": "En attente de {count, plural, one {{count} pull request} other {{count} pull requests}}",
   "4f1905eade104e75": "En attente de {agents, plural, one {{agents} agent} other {{agents} agents}} et de {pullRequests, plural, one {{pullRequests} pull request} other {{pullRequests} pull requests}}",

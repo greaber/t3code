@@ -1,6 +1,6 @@
 // @effect-diagnostics globalTimers:off - Shelf placement timers run in web and native clients, outside an Effect runtime.
 import { threadRuntimeIsActive, type EnvironmentThreadShell } from "./models.ts";
-import { hasOpenWait } from "./threadInboxStatus.ts";
+import { overdueAt, wantsDecision } from "./threadInboxStatus.ts";
 import { toSortableTimestamp } from "./threadSort.ts";
 import { effectiveSnoozed } from "./threadSettled.ts";
 
@@ -16,6 +16,8 @@ type WorkingThreadInput = Pick<
   | "remoteWorking"
   | "inboxStatus"
   | "latestUserAuthoredMessageAt"
+  | "lastVisitedAt"
+  | "pendingGuestMessageCount"
 >;
 
 const clockMs = () => {
@@ -31,6 +33,17 @@ function runAnswersUser(thread: WorkingThreadInput): boolean {
   return sentAt !== null && (requestedAt === null || sentAt >= requestedAt);
 }
 
+/** Waits T3 Code can't see keep a thread in Working only while it has nothing for the user. */
+function onlyWaits(thread: WorkingThreadInput, nowMs: number): boolean {
+  const until = overdueAt(thread.inboxStatus);
+  if (until === null || until <= nowMs || thread.latestRun?.status !== "completed") return false;
+  if (wantsDecision(thread)) return false;
+  // An answer stays in the inbox until the user has read it.
+  const completedAt = toSortableTimestamp(thread.latestRun.completedAt ?? undefined) ?? 0;
+  const visitedAt = toSortableTimestamp(thread.lastVisitedAt ?? undefined);
+  return !(runAnswersUser(thread) && visitedAt !== null && completedAt > visitedAt);
+}
+
 /** Whether the thread has nothing for the user and carries on by itself. */
 export function isThreadWorking(thread: WorkingThreadInput, nowMs = clockMs()): boolean {
   if (thread.hasPendingApprovals || thread.hasPendingUserInput) return false;
@@ -39,13 +52,13 @@ export function isThreadWorking(thread: WorkingThreadInput, nowMs = clockMs()): 
   const status = thread.inboxStatus;
   if (status != null) {
     if (status.asks.length > 0) return false;
-    // Background wakes must not move a thread with follow-ups in and out of the inbox.
-    if (status.followUps.length > 0 && !(active && runAnswersUser(thread))) return false;
+    // Background wakes must not move a thread with follow-ups in and out of the inbox, and work
+    // on another machine is not this thread answering.
+    const answering = threadRuntimeIsActive(thread.runtime) && runAnswersUser(thread);
+    if (status.followUps.length > 0 && !answering) return false;
   }
   if (thread.remoteWorking) return true;
-  if (!active && thread.runtime?.status !== "idle") {
-    return thread.latestRun?.status === "completed" && hasOpenWait(status, nowMs);
-  }
+  if (!active && thread.runtime?.status !== "idle") return onlyWaits(thread, nowMs);
   const run = thread.latestRun;
   const runSettled =
     run !== null &&
@@ -180,6 +193,8 @@ export function createInboxReturnTracker() {
     {
       working: boolean;
       deadline: number | null;
+      /** When a wait the thread reported runs out, which no shell update announces. */
+      overdueAt: number | null;
       placement: string | null;
       endedAt: number | null;
     }
@@ -194,6 +209,7 @@ export function createInboxReturnTracker() {
     let next = Infinity;
     for (const state of states.values()) {
       if (state.deadline !== null) next = Math.min(next, state.deadline);
+      if (state.working && state.overdueAt !== null) next = Math.min(next, state.overdueAt);
     }
     if (next === Infinity) return;
     timer = setTimeout(
@@ -205,6 +221,8 @@ export function createInboxReturnTracker() {
             state.deadline = null;
             returns.set(key, at);
           }
+          // Listeners observe again, and that decides where the thread goes.
+          if (state.overdueAt !== null && state.overdueAt <= at) state.overdueAt = null;
         }
         schedule();
         version++;
@@ -281,7 +299,14 @@ export function createInboxReturnTracker() {
             : null;
         const working = actual || (deadline !== null && deadline > at);
         if (previous?.working && !working) returns.set(key, at);
-        states.set(key, { working, deadline: working ? deadline : null, placement, endedAt });
+        const runsOutAt = overdueAt(thread.inboxStatus);
+        states.set(key, {
+          working,
+          deadline: working ? deadline : null,
+          overdueAt: runsOutAt !== null && runsOutAt > at ? runsOutAt : null,
+          placement,
+          endedAt,
+        });
       }
       for (const key of states.keys()) {
         if (!present.has(key)) {

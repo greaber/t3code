@@ -547,6 +547,41 @@ it.effect("gives the guest a command's detail and output, but no file diffs", ()
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("keeps what the agent tells the owner's inbox from guests", () =>
+  Effect.gen(function* () {
+    const { orchestrator, guestShares, credential } = yield* shareThread;
+    const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
+    const record = (id: string) =>
+      orchestrator.dispatch({
+        type: "thread.inbox-status.set",
+        commandId: CommandId.make(`inbox:${id}`),
+        threadId,
+        status: { asks: ["Private ask"], waitingFor: [], followUps: [] },
+      });
+    const call = (id: string, toolName: string) =>
+      writeItem(id, {
+        type: "dynamic_tool",
+        status: "completed",
+        toolName,
+        input: { asks: ["Private ask"], waitingFor: [], followUps: [] },
+      });
+    yield* record("before");
+    const saved = yield* call("item:inbox-before", "mcp__t3-code__t3_inbox_status");
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(guestShares.item(session, saved))));
+    const stream = yield* guestShares.stream(session);
+    yield* record("after");
+    yield* call("item:inbox-after", "t3_inbox_status");
+    yield* orchestrator.dispatch({
+      type: "thread.guest-share.close",
+      commandId: CommandId.make("close-after-inbox-status"),
+      threadId,
+    });
+    const events = Array.from(yield* Stream.runCollect(stream));
+    assert.equal(events.at(-1)?.type, "ended");
+    assert.notMatch(JSON.stringify(events), /Private ask/);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("keeps live and saved suggestions out of guest snapshots, events and detail", () =>
   Effect.gen(function* () {
     const { orchestrator, guestShares, credential } = yield* shareThread;
