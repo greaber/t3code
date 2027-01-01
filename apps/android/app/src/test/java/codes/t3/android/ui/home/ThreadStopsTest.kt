@@ -182,8 +182,10 @@ class ThreadStopsTest {
         val more = asks.copy(asks = asks.asks + "And when?")
         for (now in listOf(30_000L, 39_000L)) see(now, woken(30_000, more))
         assertEquals("another question", 2, delivered.size)
-        for (now in listOf(40_000L, 49_000L)) see(now, woken(40_000, more, "completed"))
-        assertEquals("all work is done", 3, delivered.size)
+        for (now in listOf(40_000L, 49_000L)) see(now, woken(40_000, more.copy(askedAt = 39_500)))
+        assertEquals("the same questions, asked again", 3, delivered.size)
+        for (now in listOf(50_000L, 59_000L)) see(now, woken(50_000, more.copy(askedAt = 39_500), "completed"))
+        assertEquals("all work is done", 4, delivered.size)
     }
 
     @Test fun onlyANewAskAlertsDuringASnooze() {
@@ -204,6 +206,8 @@ class ThreadStopsTest {
         val later = InboxStatus.Wait("a review", 90_000)
         assertEquals("Overdue: the import fix\nFollow-up: clearer errors\nWaiting for: a review",
             reason(done(1).says(InboxStatus(waitingFor = listOf(later) + wait.waitingFor, followUps = listOf("clearer errors")))))
+        val both = InboxStatus(asks = listOf("Which order?"), askedAt = 1, waitingFor = wait.waitingFor + InboxStatus.Wait("a review", 55_000))
+        assertEquals("the wait that just ran out comes first", "Overdue: a review\nWhich order?\nOverdue: the import fix", reason(done(1).says(both)))
         assertEquals("only an answer", "Ready for review\nWaiting for: a review", reason(done(1).says(InboxStatus(waitingFor = listOf(later)))))
         assertEquals("Ready to settle", reason(done(1).says(InboxStatus())))
         assertEquals("its agent said nothing", "Ready for review · Settle or follow up", reason(done(1)))

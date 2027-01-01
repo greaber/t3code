@@ -31,8 +31,18 @@ private val SidebarRow.held: Boolean
             thread.runtime !in setOf("completed", "failed", "idle")
     }
 
-/** What the user may act on, without what the thread still waits for. */
-private val SidebarRow.news get() = facts.filter { it.kind != ThreadFact.Kind.Waiting }
+/** What the thread says in an alert. What the alert is for goes before what the thread still waits for. */
+private val SidebarRow.lines: List<String>
+    get() {
+        val ranOut = thread.sidebar.inboxStatus?.waitingFor?.find { overdueIsNews && it.until == overdueAt }
+        val (waits, news) = facts.partition { it.kind == ThreadFact.Kind.Waiting }
+        return (listOfNotNull(ranOut?.let { "Overdue: ${it.what}" }) + news.map { it.text })
+            .ifEmpty { listOf("Ready for review") }.plus(waits.map { it.text }).distinct()
+    }
+
+/** Changes when the user is asked something or a wait runs out, even in the same words as before. */
+private val SidebarRow.news
+    get() = Triple(facts.filter { it.kind != ThreadFact.Kind.Waiting }, thread.sidebar.inboxStatus?.askedAt, overdueAt)
 
 private fun SidebarRow.stopSilenced(end: Long): Boolean {
     val info = thread.sidebar
@@ -48,21 +58,18 @@ private fun SidebarRow.stopSilenced(end: Long): Boolean {
         childRequest || info.hasGuestRequest == true
 }
 
-/**
- * Says what the thread's card says, one line each. Android shows only the first until the user expands
- * it, so what the alert is for goes before what the thread still waits for.
- */
+/** Says what the thread's card says, one line each. Android shows only the first until the user expands it. */
 internal fun SidebarRow.stopReason(): String = when {
     thread.runtime == "failed" && !overdueIsNews -> "Thread failed · Review the error"
     thread.planReady && !overdueIsNews -> "Plan ready for review"
-    facts.isNotEmpty() -> (news.map { it.text }.ifEmpty { listOf("Ready for review") } + (facts - news).map { it.text }).joinToString("\n")
+    facts.isNotEmpty() -> lines.joinToString("\n")
     shelf == Shelf.Settled -> "Ready for review"
     else -> "Ready for review · Settle or follow up"
 }
 
 internal class ThreadStops {
     private data class Seen(
-        val handled: Long, val pending: Long? = null, val deadline: Long? = null, val said: List<ThreadFact>? = null,
+        val handled: Long, val pending: Long? = null, val deadline: Long? = null, val said: Triple<List<ThreadFact>, Long?, Long?>? = null,
     )
     private val seen = mutableMapOf<ThreadKey, Seen>()
 
