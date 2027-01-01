@@ -200,6 +200,13 @@ object T3Commands {
         if (pin && orderKey != null) put("orderKey", orderKey)
     }
 
+    fun reorderActiveThread(threadId: String, orderKey: String): JsonObject = buildJsonObject {
+        put("type", "thread.active.reorder")
+        put("commandId", newCommandId())
+        put("threadId", threadId)
+        put("orderKey", orderKey)
+    }
+
     fun archiveThread(threadId: String, archive: Boolean): JsonObject = buildJsonObject {
         put("type", if (archive) "thread.archive" else "thread.unarchive")
         put("commandId", newCommandId())

@@ -89,7 +89,7 @@ class ThreadActionsTest {
 
     @Test fun settlementRequiresConfirmationAndLocksOnlyTheSubmittedThread() = runTest {
         val receipt = CompletableDeferred<Unit>()
-        val undo = SettleUndo(first, true, SidebarInfo(pinOrderKey = "z"))
+        val undo = SettleUndo(first, true, SidebarInfo(pinOrderKey = "z"), null)
         var returnedHome = 0
         fun returnHome(): Boolean {
             returnedHome++
@@ -98,6 +98,7 @@ class ThreadActionsTest {
         repeat(2) { actions.changeSettlement(first, undo, ::returnHome) { receipt.await() } }
         runCurrent()
         assertTrue(actions.isChangingSettlement(first))
+        assertTrue(actions.isSettling(first))
         assertFalse(actions.isChangingSettlement(other))
         assertEquals(0, returnedHome)
         assertEquals(null, actions.settleUndo)
@@ -107,6 +108,8 @@ class ThreadActionsTest {
         actions.dismissUndo(other)
         assertEquals(undo, actions.settleUndo)
         actions.changeSettlement(first) {}
+        assertTrue(actions.isChangingSettlement(first))
+        assertFalse(actions.isSettling(first))
         assertEquals(null, actions.settleUndo)
         runCurrent()
         actions.changeSettlement(first, undo, onSettled = { false }) {}

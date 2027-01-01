@@ -297,7 +297,7 @@ internal fun ThreadScreen(
         if (!canSettle) return
         val current = thread ?: return
         actions.changeSettlement(
-            key, SettleUndo(key, current.pinnedAt != null, current.sidebar),
+            key, SettleUndo(key, current.pinnedAt != null, current.sidebar, home.sidebar.value.row(key)?.shelf),
             // A recording started while waiting for the server would be lost on navigation.
             onSettled = { !sendingAudio && !audio.hasAudio && onSettled() },
         ) { syncManager.toggleSettle(envId, threadId, true) }
@@ -762,7 +762,7 @@ internal fun ThreadScreen(
                 .nestedScroll(scroll)
                 .padding(innerPadding),
             canSettle = canSettle,
-            settling = changingSettlement && !settled,
+            settling = actions.isSettling(key),
             onSettle = { settle() },
         ) {
             if (historyCursor != null) {

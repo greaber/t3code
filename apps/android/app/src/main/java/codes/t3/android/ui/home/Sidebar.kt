@@ -13,6 +13,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
@@ -106,6 +107,7 @@ internal data class Sidebar(
     val nextChange: Long? = null,
     val connected: Set<String> = emptySet(),
     val offline: List<ThreadListRow> = emptyList(),
+    val loading: Boolean = false,
 ) {
     val listed = rows.filter { !it.nested && it.shelf != Shelf.Archived }
     val searchable = rows.filter { !it.moved }
@@ -296,5 +298,7 @@ internal class HomeThreads(sync: T3SyncManager, scope: CoroutineScope) {
             } while (true)
         }
         .flowOn(Dispatchers.Default)
-        .stateIn(scope, SharingStarted.Lazily, Sidebar())
+        .stateIn(scope, SharingStarted.Lazily, Sidebar(loading = true))
+
+    suspend fun projectActivity(envId: String) = sidebar.first { !it.loading }.projectActivity(envId)
 }

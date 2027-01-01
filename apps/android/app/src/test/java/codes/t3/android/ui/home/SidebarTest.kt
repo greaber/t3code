@@ -7,6 +7,7 @@ import codes.t3.android.protocol.SNOOZE_INDEFINITELY
 import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.sync.MirrorRoutes
 import codes.t3.android.ui.newthread.projectsForNewThread
+import codes.t3.android.ui.thread.SettleUndo
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
@@ -41,6 +42,21 @@ class SidebarTest {
             listOf("pinned", "T3", "A", "B", "C"),
             projects.projectsForNewThread("phone", sidebar.projectActivity("phone")).map { it.projectId },
         )
+    }
+
+    @Test fun undoOnlyRestoresAnEffectiveSnooze() {
+        fun restoredUntil(thread: ThreadListRow): Long? {
+            val shelf = arrange(thread).listed.single().shelf
+            return SettleUndo(thread.key, false, thread.sidebar, shelf).sidebar.snoozedUntil
+        }
+        val snoozed = row.copy(sidebar = SidebarInfo(snoozedAt = 100, snoozedUntil = SNOOZE_INDEFINITELY))
+        assertEquals(SNOOZE_INDEFINITELY, restoredUntil(snoozed))
+        assertEquals(null, restoredUntil(snoozed.copy(
+            status = "failed", sidebar = snoozed.sidebar.copy(completedAt = 300),
+        )))
+        assertEquals(null, restoredUntil(snoozed.copy(
+            hasPendingRequest = true, pendingRequestKind = "user_input", sidebar = snoozed.sidebar.copy(questionAt = 300),
+        )))
     }
 
     @Test fun aFailureThatWokeTheThreadEarlyKeepsItsBadgeAfterTheScheduledWake() {

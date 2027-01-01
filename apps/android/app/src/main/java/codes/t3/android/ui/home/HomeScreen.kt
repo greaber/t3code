@@ -584,7 +584,7 @@ internal fun HomeScreen(
                                     onToggleSettle = {
                                         val settle = thread.settledOverride != "settled"
                                         val before = if (settle) {
-                                            SettleUndo(thread.key, thread.pinnedAt != null, thread.sidebar)
+                                            SettleUndo(thread.key, thread.pinnedAt != null, thread.sidebar, row.shelf)
                                         } else null
                                         actions.changeSettlement(thread.key, before, onSettled = { scope.isActive }) {
                                             syncManager.toggleSettle(thread.environmentId, thread.threadId, settle)

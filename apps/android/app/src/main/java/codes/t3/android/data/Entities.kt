@@ -111,6 +111,7 @@ data class ThreadEntity(
 
 data class SidebarInfo(
     val pinOrderKey: String? = null,
+    val activeOrderKey: String? = null,
     val unsettledAt: Long? = null,
     val requestedAt: Long? = null,
     val completedAt: Long? = null,

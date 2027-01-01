@@ -224,7 +224,7 @@ interface ThreadDao {
         SELECT environmentId, threadId, projectId, title, status, branch, latestVisibleMessageText,
                hasPendingRequest, pendingRequestKind, hasActionablePlan, pinnedAt, archivedAt,
                settledOverride, linkedPrNumber, isSubagent, updatedAt, createdAt, settledAt, lastVisitedAt,
-               interactionMode, pinOrderKey, unsettledAt, requestedAt, completedAt, sentAt, activityAt,
+               interactionMode, pinOrderKey, activeOrderKey, unsettledAt, requestedAt, completedAt, sentAt, activityAt,
                snoozedAt, snoozedUntil, questionAt, questions, parentEnvironmentId, parentThreadId,
                continuedEnvironmentId, continuedThreadId, sidebarStatus, childRunLive, sideChat,
                hasGuestRequest, blockedOnThreadWait, hasError, quietStop, suggestionJson,

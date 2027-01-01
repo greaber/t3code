@@ -16,6 +16,7 @@ import codes.t3.android.data.SidebarInfo
 import codes.t3.android.protocol.UserQuestion
 import codes.t3.android.protocol.ThreadSuggestion
 import codes.t3.android.sync.CommandQueuedOffline
+import codes.t3.android.ui.home.Shelf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -28,7 +29,10 @@ internal fun threadActions(): ThreadActions {
 
 internal data class ThreadKey(val environmentId: String, val threadId: String)
 
-internal class SettleUndo(val key: ThreadKey, val pinned: Boolean, val sidebar: SidebarInfo)
+internal class SettleUndo(val key: ThreadKey, val pinned: Boolean, before: SidebarInfo, shelf: Shelf?) {
+    // An ask or failure can wake a thread without clearing its future snooze timestamp.
+    val sidebar = if (before.snoozedUntil != null && shelf != Shelf.Snoozed) before.copy(snoozedUntil = null) else before
+}
 
 internal class QuestionDraft(val questions: List<UserQuestion>) {
     val choices = mutableStateOf(mapOf<String, List<String>>())
@@ -83,6 +87,7 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
     fun isSending(key: ThreadKey) = sending[key] == true
 
     fun isChangingSettlement(key: ThreadKey) = key in changingSettlement
+    fun isSettling(key: ThreadKey) = changingSettlement[key] == true
 
     var settleUndo by mutableStateOf<SettleUndo?>(null)
         private set
@@ -99,7 +104,7 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
     ) {
         if (isChangingSettlement(key)) return
         dismissUndo(key)
-        changingSettlement[key] = true
+        changingSettlement[key] = undo != null
         perform("Could not confirm the settled state change.") {
             try {
                 change()

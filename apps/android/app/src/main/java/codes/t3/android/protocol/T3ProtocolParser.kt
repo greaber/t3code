@@ -614,6 +614,7 @@ object T3ProtocolParser {
         }
         return SidebarInfo(
             pinOrderKey = obj.string("pinOrderKey"),
+            activeOrderKey = obj.string("activeOrderKey"),
             unsettledAt = time("unsettledAt"),
             requestedAt = requested,
             completedAt = completed,

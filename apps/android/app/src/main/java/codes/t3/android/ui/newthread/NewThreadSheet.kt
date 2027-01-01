@@ -117,10 +117,13 @@ fun NewThreadSheet(
     }
 
     // Take one snapshot per server so a run finishing doesn't move a project under the user's finger.
-    val activity = remember(selectedEnvId) {
-        (context.applicationContext as T3Application).home.sidebar.value.projectActivity(selectedEnvId)
+    var activity by remember(selectedEnvId) { mutableStateOf<Map<String, Long>?>(null) }
+    LaunchedEffect(selectedEnvId) {
+        activity = (context.applicationContext as T3Application).home.projectActivity(selectedEnvId)
     }
-    val envProjects = remember(projects, selectedEnvId) { projects.projectsForNewThread(selectedEnvId, activity) }
+    val envProjects = remember(projects, selectedEnvId, activity) {
+        activity?.let { projects.projectsForNewThread(selectedEnvId, it) }.orEmpty()
+    }
     var showAllProjects by remember(selectedEnvId) { mutableStateOf(false) }
     var selectedProjectId by remember(selectedEnvId) { mutableStateOf("") }
     LaunchedEffect(envProjects, selectedEnvId) {
