@@ -223,6 +223,27 @@ class ThreadStopsTest {
         assertTrue(delivered.isEmpty())
     }
 
+    @Test fun anAnnouncedQuestionIsNotRepeatedAfterItWasSetAside() {
+        val aside = listOf<Pair<String, ThreadListRow.() -> ThreadListRow>>(
+            "snoozed" to { copy(sidebar = sidebar.copy(snoozedAt = 10_000, snoozedUntil = 20_000)) },
+            "settled" to { copy(settledOverride = "settled", settledAt = 10_000) },
+            "archived" to { copy(archivedAt = 10_000) },
+        )
+        fun each(now: Long, row: (ThreadListRow.() -> ThreadListRow) -> ThreadListRow) =
+            see(now, *aside.map { (id, edit) -> row(edit).copy(threadId = id) }.toTypedArray())
+        each(0) { running }
+        for (now in listOf(1_000L, 9_000L)) each(now) { asking(1_000) }
+        assertEquals(aside.map { it.first }.toSet(), delivered.toSet())
+        assertEquals(3, delivered.size)
+        each(15_000) { it(asking(1_000)) }
+        for (now in listOf(30_000L, 39_000L)) each(now) { asking(30_000) }
+        assertEquals("a subagent returned after the user brought it back", 3, delivered.size)
+        // Asked again in the same words while the next run goes on.
+        each(40_000) { running.copy(sidebar = running.sidebar.copy(inboxStatus = asking(1).sidebar.inboxStatus?.copy(askedAt = 39_900))) }
+        for (now in listOf(50_000L, 59_000L)) each(now) { asking(50_000) { copy(inboxStatus = inboxStatus?.copy(askedAt = 39_900)) } }
+        assertEquals("asked again", 6, delivered.size)
+    }
+
     @Test fun aSnoozedQuestionIsNotRepeatedAfterTheSnoozeEnds() {
         fun snoozed(at: Long) = asking(at) { copy(snoozedAt = 2_000, snoozedUntil = 20_000) }
         see(0, running)
