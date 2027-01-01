@@ -41,8 +41,12 @@ private val SidebarRow.lines: List<String>
     }
 
 /** Changes when the user is asked something or a wait runs out, even in the same words as before. */
-private val SidebarRow.news
-    get() = Triple(facts.filter { it.kind != ThreadFact.Kind.Waiting }, thread.sidebar.inboxStatus?.askedAt, overdueAt)
+private data class News(val asks: List<String>?, val followUps: List<String>?, val askedAt: Long?, val overdueAt: Long?)
+
+/** From what the agent recorded, because a snoozed card has no lines. Null until the run has ended. */
+private val SidebarRow.news: News?
+    get() = thread.sidebar.inboxStatus.takeIf { thread.status == "completed" }
+        ?.let { News(it.asks, it.followUps, it.askedAt, overdueAt) }
 
 private fun SidebarRow.stopSilenced(end: Long): Boolean {
     val info = thread.sidebar
@@ -69,7 +73,7 @@ internal fun SidebarRow.stopReason(): String = when {
 
 internal class ThreadStops {
     private data class Seen(
-        val handled: Long, val pending: Long? = null, val deadline: Long? = null, val said: Triple<List<ThreadFact>, Long?, Long?>? = null,
+        val handled: Long, val pending: Long? = null, val deadline: Long? = null, val said: News? = null,
     )
     private val seen = mutableMapOf<ThreadKey, Seen>()
 
@@ -86,7 +90,7 @@ internal class ThreadStops {
             // A cached shell is a baseline for replay. Only a current list may start the timer.
             // Old databases and projection-only rows have no shell metadata to compare.
             if (t.environmentId !in sidebar.connected || info.sidebarStatus == null) {
-                if (previous == null && info.sidebarStatus != null) seen[key] = Seen(end)
+                if (previous == null && info.sidebarStatus != null) seen[key] = Seen(end, said = row.news)
                 if (previous?.deadline != null) seen[key] = previous.copy(deadline = null)
                 continue
             }
@@ -94,7 +98,7 @@ internal class ThreadStops {
             if (previous == null || silent || end <= previous.handled || row.held) {
                 val handled = previous?.handled ?: 0L
                 // What the user saw or set aside counts as said, so a later run that ends with it has nothing new.
-                seen[key] = if (previous == null || silent) Seen(maxOf(handled, end), said = row.news)
+                seen[key] = if (previous == null || silent) Seen(maxOf(handled, end), said = row.news ?: previous?.said)
                     else Seen(handled, said = previous.said)
                 continue
             }

@@ -202,6 +202,35 @@ class ThreadStopsTest {
         assertEquals("a subagent returned", listOf("unread"), delivered)
     }
 
+    private fun asking(at: Long, edit: SidebarInfo.() -> SidebarInfo = { this }) =
+        done(at).says(InboxStatus(asks = listOf("Which order?"), askedAt = 900))
+            .let { it.copy(sidebar = it.sidebar.copy(sidebarStatus = "idle").edit()) }
+
+    @Test fun aQuestionRecordedBeforeItsRunEndsStillAlerts() {
+        val asks = asking(1_000).sidebar.inboxStatus
+        see(0, running)
+        see(900, running.copy(sidebar = running.sidebar.copy(inboxStatus = asks)))
+        // Background work makes a running thread read as idle.
+        see(950, running.copy(sidebar = SidebarInfo(sidebarStatus = "idle", inboxStatus = asks)))
+        for (now in listOf(1_000L, 9_000L)) see(now, asking(1_000))
+        assertEquals(listOf("root"), delivered)
+    }
+
+    @Test fun aQuestionInTheCachedListIsNotRepeatedAfterAStart() {
+        see(0, asking(1_000), connected = emptySet())
+        for (now in listOf(2_000L, 9_000L)) see(now, asking(1_000))
+        for (now in listOf(10_000L, 19_000L)) see(now, asking(10_000))
+        assertTrue(delivered.isEmpty())
+    }
+
+    @Test fun aSnoozedQuestionIsNotRepeatedAfterTheSnoozeEnds() {
+        fun snoozed(at: Long) = asking(at) { copy(snoozedAt = 2_000, snoozedUntil = 20_000) }
+        see(0, running)
+        for (now in listOf(3_000L, 15_000L)) see(now, snoozed(1_000))
+        for (now in listOf(30_000L, 39_000L)) see(now, snoozed(30_000))
+        assertTrue(delivered.isEmpty())
+    }
+
     @Test fun onlyANewAskAlertsDuringASnooze() {
         fun asked(at: Long) = done(1_000).let {
             it.copy(sidebar = it.sidebar.copy(snoozedAt = 500, snoozedUntil = 90_000,
