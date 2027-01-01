@@ -239,35 +239,6 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
     }),
   );
 
-  it.effect("records concurrent sends once per remote run on the same linked thread", () =>
-    Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const parent = yield* seedLiveParent("overlapping-sends");
-      const send = (message: string, runId: RunId) =>
-        orchestrator.dispatch({
-          type: "delegated_task.remote.request",
-          commandId: CommandId.make(`command:overlapping:${message}`),
-          parentThreadId: parent.threadId,
-          parentRunId: parent.runId,
-          parentNodeId: parent.rootNodeId,
-          task: message,
-          driver: ProviderDriverKind.make("remote"),
-          modelSelection,
-          remoteChild: { ...remoteChild, runId },
-        });
-      const first = RunId.make("run:overlapping:first");
-      const second = RunId.make("run:overlapping:second");
-      yield* Effect.all([send("original", first), send("restart", first), send("next", second)], {
-        concurrency: "unbounded",
-      });
-      const { subagents } = yield* orchestrator.getThreadProjection(parent.threadId);
-      assert.sameMembers(
-        subagents.map((task) => task.remoteChild?.runId),
-        [first, second],
-      );
-    }),
-  );
-
   it.effect("keeps a newer stop recoverable after an older acknowledgement", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
