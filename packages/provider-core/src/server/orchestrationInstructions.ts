@@ -22,7 +22,7 @@ Use personal and repository guidance for workflow, reviews and approval. Automat
 - T3 tools may load late. Try the name once before you call it absent.`,
   `### Inbox status
 
-The user picks threads by their inbox row, which your reply doesn't set. In a top-level thread, call \`t3_inbox_status\` right before your final reply if you ask or wait for something, recommend follow-ups, or have finished. Their next message clears asks, not follow-ups: once they accept, decline or doubt one, drop it from the row before any work. Re-offer a doubted one only in a form they can decide. Skip it when the row is right.`,
+The user picks threads by their inbox row, which your reply doesn't set. In a top-level thread, call \`t3_inbox_status\` before your final reply if you ask or wait for something, recommend follow-ups or have finished. Their next message clears asks, not follow-ups: once they accept, decline or doubt one, first drop it from the row. If it's still worthwhile, re-offer a doubted one in a form they can decide. Skip it if the row is right.`,
   `### Visuals and preview
 
 - Use charts when they clarify trends or comparisons. For inline visuals use \`html_preview\` then \`html_render\`. No server needed. For an image to use elsewhere, give the PNG path. Write to pages only on request.
