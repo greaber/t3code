@@ -1,8 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off - Tests kill the server or its helper and watch commands through a FIFO.
 import { isWindowsCommandNotFound } from "@t3tools/provider-core/server/snapshotProbe";
 import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
 import * as NodeModule from "node:module";
+import * as NodeStream from "node:stream";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeChildProcessSpawner from "@effect/platform-node-shared/NodeChildProcessSpawner";
 import { describe, expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -604,6 +607,56 @@ describe("ProcessRunner.layer", () => {
           ),
         ),
       ),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+    "closes abandoned pipes after launcher loss without signalling a possibly reused PID",
+    () =>
+      Effect.gen(function* () {
+        for (const scenario of ["before release", "during termination", "unreferenced"]) {
+          const stdin = new NodeStream.PassThrough();
+          const stdout = new NodeStream.PassThrough();
+          const stderr = new NodeStream.PassThrough();
+          const loseLauncher = () => {
+            child.lost = true;
+            child.emit("lost", new Error("launcher exited"));
+          };
+          const child = Object.assign(new NodeEvents.EventEmitter(), {
+            pid: 2 ** 31 - 1,
+            exitCode: null,
+            signalCode: null,
+            stdin,
+            stdout,
+            stderr,
+            stdio: [stdin, stdout, stderr],
+            lost: false,
+            ref() {},
+            unref() {},
+            kill: () => {
+              expect(child.lost).toBe(false);
+              loseLauncher();
+              return true;
+            },
+          });
+          const layer = NodeChildProcessSpawner.layerWithSpawn(() => {
+            queueMicrotask(() => child.emit("spawn"));
+            return child;
+          });
+          yield* Effect.gen(function* () {
+            const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+            const handle = yield* spawner.spawn(ChildProcess.make("git", [], { detached: false }));
+            if (scenario === "during termination") return;
+            if (scenario === "unreferenced") yield* Effect.asVoid(handle.unref);
+            loseLauncher();
+            yield* Effect.flip(handle.exitCode);
+            expect(stdout.destroyed).toBe(false);
+          }).pipe(Effect.scoped, Effect.provide(layer));
+          for (const pipe of child.stdio) {
+            expect(pipe.destroyed, scenario).toBe(scenario !== "unreferenced");
+            pipe.destroy();
+          }
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   // Under load the server reads the helper's replies late; that is not a hung helper.
