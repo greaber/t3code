@@ -151,6 +151,8 @@ class ThreadStopsTest {
         assertEquals("overdue after it was read", listOf("root"), run(0L to running, 1_000L to read, 53_000L to read, 58_000L to read))
         assertEquals("overdue after a restart", listOf("root"), run(9_000L to woken, 53_000L to woken, 58_000L to woken))
         assertEquals("overdue before a restart", emptyList<String>(), run(53_000L to woken, 58_000L to woken))
+        val checked = woken.copy(sidebar = woken.sidebar.copy(quietStop = true))
+        assertEquals("overdue after a quiet check", listOf("root"), run(0L to running, 1_000L to checked, 53_000L to checked, 58_000L to checked))
         val twice = done(1_000).says(InboxStatus(waitingFor = wait.waitingFor + InboxStatus.Wait("a review", 70_000)))
         assertEquals("each wait that runs out", listOf("root", "root"),
             run(0L to running, 1_000L to twice, 53_000L to twice, 58_000L to twice, 70_000L to twice, 75_000L to twice))
@@ -173,6 +175,15 @@ class ThreadStopsTest {
         assertTrue("its run goes on", delivered.isEmpty())
         for (now in listOf(10_000L, 19_000L)) see(now, idle.says(asks), idle.copy(threadId = "quiet"))
         assertEquals(listOf("root"), delivered)
+
+        fun woken(at: Long, asks: InboxStatus, status: String = "idle") = done(at).says(asks).let { it.copy(sidebar = it.sidebar.copy(sidebarStatus = status)) }
+        for (now in listOf(20_000L, 29_000L)) see(now, woken(20_000, asks))
+        assertEquals("a subagent returned, and nothing is new", 1, delivered.size)
+        val more = asks.copy(asks = asks.asks + "And when?")
+        for (now in listOf(30_000L, 39_000L)) see(now, woken(30_000, more))
+        assertEquals("another question", 2, delivered.size)
+        for (now in listOf(40_000L, 49_000L)) see(now, woken(40_000, more, "completed"))
+        assertEquals("all work is done", 3, delivered.size)
     }
 
     @Test fun onlyANewAskAlertsDuringASnooze() {

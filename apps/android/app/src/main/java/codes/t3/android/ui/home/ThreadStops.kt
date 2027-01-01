@@ -18,15 +18,21 @@ internal const val STOP_GRACE_MS = 5_000L
 /** When the thread last had news: a run ended, or a wait ran out. */
 private val SidebarRow.stoppedAt get() = maxOf(thread.sidebar.completedAt ?: 0L, overdueAt ?: 0L)
 
+private val SidebarRow.overdueIsNews get() = (overdueAt ?: 0L) > (thread.sidebar.completedAt ?: 0L)
+
+private val SidebarRow.background get() = remoteWorking || waiting || thread.runtime == "idle"
+
 /** Work goes on, and nothing needs the user before it ends. A question or an overdue wait does. */
 private val SidebarRow.held: Boolean
     get() {
-        val background = remoteWorking || waiting || thread.runtime == "idle"
         // Background work can also read as idle while a run goes on.
         val needsUser = thread.status == "completed" && (asks || overdueAt != null)
-        return thread.sidebar.quietStop == true || background && !needsUser ||
+        return thread.sidebar.quietStop == true && !overdueIsNews || background && !needsUser ||
             thread.runtime !in setOf("completed", "failed", "idle")
     }
+
+/** What the user may act on, without what the thread still waits for. */
+private val SidebarRow.news get() = facts.filter { it.kind != ThreadFact.Kind.Waiting }
 
 private fun SidebarRow.stopSilenced(end: Long): Boolean {
     val info = thread.sidebar
@@ -46,20 +52,18 @@ private fun SidebarRow.stopSilenced(end: Long): Boolean {
  * Says what the thread's card says, one line each. Android shows only the first until the user expands
  * it, so what the alert is for goes before what the thread still waits for.
  */
-internal fun SidebarRow.stopReason(): String {
-    val (waits, news) = facts.partition { it.kind == ThreadFact.Kind.Waiting }
-    val runEnded = stoppedAt == thread.sidebar.completedAt
-    return when {
-        runEnded && thread.runtime == "failed" -> "Thread failed · Review the error"
-        runEnded && thread.planReady -> "Plan ready for review"
-        facts.isNotEmpty() -> (news.map { it.text }.ifEmpty { listOf("Ready for review") } + waits.map { it.text }).joinToString("\n")
-        shelf == Shelf.Settled -> "Ready for review"
-        else -> "Ready for review · Settle or follow up"
-    }
+internal fun SidebarRow.stopReason(): String = when {
+    thread.runtime == "failed" && !overdueIsNews -> "Thread failed · Review the error"
+    thread.planReady && !overdueIsNews -> "Plan ready for review"
+    facts.isNotEmpty() -> (news.map { it.text }.ifEmpty { listOf("Ready for review") } + (facts - news).map { it.text }).joinToString("\n")
+    shelf == Shelf.Settled -> "Ready for review"
+    else -> "Ready for review · Settle or follow up"
 }
 
 internal class ThreadStops {
-    private data class Seen(val handled: Long, val pending: Long? = null, val deadline: Long? = null)
+    private data class Seen(
+        val handled: Long, val pending: Long? = null, val deadline: Long? = null, val said: List<ThreadFact>? = null,
+    )
     private val seen = mutableMapOf<ThreadKey, Seen>()
 
     fun observe(sidebar: Sidebar, now: Long, notify: (SidebarRow) -> Unit): Long? {
@@ -82,15 +86,16 @@ internal class ThreadStops {
             val silent = row.stopSilenced(end)
             if (previous == null || silent || end <= previous.handled || row.held) {
                 val handled = previous?.handled ?: 0L
-                seen[key] = Seen(if (previous == null || silent) maxOf(handled, end) else handled)
+                seen[key] = Seen(if (previous == null || silent) maxOf(handled, end) else handled, said = previous?.said)
                 continue
             }
             val deadline = previous.deadline?.takeIf { previous.pending == end } ?: (now + STOP_GRACE_MS)
             if (deadline <= now) {
-                seen[key] = Seen(end)
-                notify(row)
+                seen[key] = Seen(end, said = row.news)
+                // Each subagent that returns ends another run, which repeats the same question.
+                if (!row.background || row.news != previous.said) notify(row)
             } else {
-                seen[key] = Seen(previous.handled, end, deadline)
+                seen[key] = Seen(previous.handled, end, deadline, previous.said)
                 next = minOf(next, deadline)
             }
         }
