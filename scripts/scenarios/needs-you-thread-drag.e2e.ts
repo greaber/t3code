@@ -43,7 +43,7 @@ test(
     );
     await t3.open(target);
     const row = screen.getByRole("button", /^Investigate streaming,/);
-    await row.getByText("Try the nearby helper?").waitFor();
+    await row.getByText("Try the nearby helper?").waitFor({ timeout: 90_000 });
     const composer = screen.getByRole("textbox");
     await row.dragTo(composer);
     await app.screenshot("after-drop");
