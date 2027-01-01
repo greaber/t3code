@@ -93,7 +93,9 @@ internal class ThreadStops {
             val silent = row.stopSilenced(end)
             if (previous == null || silent || end <= previous.handled || row.held) {
                 val handled = previous?.handled ?: 0L
-                seen[key] = Seen(if (previous == null || silent) maxOf(handled, end) else handled, said = previous?.said)
+                // What the user saw or set aside counts as said, so a later run that ends with it has nothing new.
+                seen[key] = if (previous == null || silent) Seen(maxOf(handled, end), said = row.news)
+                    else Seen(handled, said = previous.said)
                 continue
             }
             val deadline = previous.deadline?.takeIf { previous.pending == end } ?: (now + STOP_GRACE_MS)

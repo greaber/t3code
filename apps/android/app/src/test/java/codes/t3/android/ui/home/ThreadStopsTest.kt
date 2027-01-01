@@ -188,6 +188,20 @@ class ThreadStopsTest {
         assertEquals("all work is done", 4, delivered.size)
     }
 
+    @Test fun aQuestionTheUserKnowsIsNotRepeatedWhileBackgroundWorkGoesOn() {
+        fun woken(id: String, at: Long, visited: Long? = null) = done(at).says(InboxStatus(asks = listOf("Which order?"), askedAt = 900))
+            .let { it.copy(threadId = id, lastVisitedAt = visited, sidebar = it.sidebar.copy(sidebarStatus = "idle")) }
+        see(0, running.copy(threadId = "read"), running.copy(threadId = "unread"))
+        // The first was read on another device within the grace period, and the app first saw the last one with its question open.
+        see(1_000, woken("read", 1_000), woken("unread", 1_000), woken("known", 1_000))
+        see(9_000, woken("read", 1_000, visited = 2_000), woken("unread", 1_000), woken("known", 1_000))
+        assertEquals(listOf("unread"), delivered)
+        for (now in listOf(10_000L, 19_000L)) {
+            see(now, woken("read", 10_000, visited = 2_000), woken("unread", 10_000), woken("known", 10_000))
+        }
+        assertEquals("a subagent returned", listOf("unread"), delivered)
+    }
+
     @Test fun onlyANewAskAlertsDuringASnooze() {
         fun asked(at: Long) = done(1_000).let {
             it.copy(sidebar = it.sidebar.copy(snoozedAt = 500, snoozedUntil = 90_000,
