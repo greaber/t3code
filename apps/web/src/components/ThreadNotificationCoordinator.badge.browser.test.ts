@@ -529,13 +529,14 @@ it.each(["was open when the app started", "the user has read"])(
     await using app = setup();
     using _timers = fakeTimers();
     const ask = { asks: ["Which order?"], askedAt: "2026-09-13T07:00:01.000Z" };
+    const read = known === "the user has read";
     const working = {
       pendingBackgroundTasks: [{ taskId: "task", kind: "subagent" }],
-      lastVisitedAt: DateTime.makeUnsafe("2026-09-13T07:00:01.500Z"),
+      lastVisitedAt: read ? DateTime.makeUnsafe("2026-09-13T07:00:01.500Z") : null,
     };
-    if (known === "the user has read") app.start();
+    if (read) app.start();
     state.shells.set("one", reported(1, ask, working));
-    if (known === "was open when the app started") app.start();
+    if (!read) app.start();
     state.shells.set("one", reported(2, ask, working));
     vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
     expect(sent()).toEqual([]);
