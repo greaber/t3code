@@ -78,7 +78,8 @@ export function threadNews(
     monitorHoldsWakeCompletion(thread.source);
   const waits = isThreadWorking(thread, nowMs) && thread.source.suggestion == null;
   if (!asks && ranOut === null && (background || waits)) return null;
-  const overdue = ranOut !== null && ranOut.at > endedAt ? ranOut : null;
+  // While background work goes on, a run that ended after the deadline completes nothing.
+  const overdue = ranOut !== null && (ranOut.at > endedAt || (background && !asks)) ? ranOut : null;
   const isNewest = (fact: ThreadInboxFact) =>
     fact.kind === "overdue" && fact.text === overdue?.what;
   return {

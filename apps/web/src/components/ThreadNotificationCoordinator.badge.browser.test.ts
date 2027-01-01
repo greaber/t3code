@@ -478,15 +478,55 @@ it("stays quiet while a thread only waits, until the wait takes too long", async
   expect(sent()).toHaveLength(1);
 });
 
-it("alerts for a suggested message in a thread that waits", async () => {
+it.each([
+  [
+    "a suggested message",
+    { suggestion: { id: "s", headline: "Merge it?", reason: "", drafts: [], order: 1 } },
+  ],
+  [
+    "an unread answer",
+    {
+      latestUserAuthoredRunCompletedAt: DateTime.makeUnsafe("2026-09-13T07:00:01.000Z"),
+      lastVisitedAt: SHELL_NOW,
+    },
+  ],
+])("alerts for %s in a thread that waits", async (_, fields) => {
   await using app = setup();
   using _timers = fakeTimers();
   vi.setSystemTime("2026-09-13T07:00:00.000Z");
   app.start();
-  const suggestion = { id: "s", headline: "Merge it?", reason: "", drafts: [], order: 1 };
-  state.shells.set("one", reported(1, { waitingFor: [wait] }, { suggestion }));
+  state.shells.set("one", reported(1, { waitingFor: [wait] }, fields));
   vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
   expect(sent()).toEqual([["Thread completed", "Test thread"]]);
+});
+
+it.each([
+  ["after the user stopped its run", "2026-09-13T08:00:00.000Z", { latestRunStopRequested: true }],
+  [
+    "while a run went on and subagents still work",
+    "2026-09-13T07:00:00.500Z",
+    { pendingBackgroundTasks: [{ taskId: "task", kind: "subagent" }] },
+  ],
+])("calls a wait overdue that ran out %s", async (_, until, fields) => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  vi.setSystemTime("2026-09-13T07:00:01.000Z");
+  app.start();
+  state.shells.set("one", reported(1, { waitingFor: [{ ...wait, until }] }, fields));
+  vi.advanceTimersByTime(60 * 60_000 + RELEASED_COMPLETION_GRACE_MS);
+  expect(sent()).toEqual([["Overdue", "Test thread\nOverdue: the fix"]]);
+});
+
+it("doesn't repeat a question that was open when the app started", async () => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  const ask = { asks: ["Which order?"], askedAt: "2026-09-13T07:00:01.000Z" };
+  const working = { pendingBackgroundTasks: [{ taskId: "task", kind: "subagent" }] };
+  state.shells.set("one", reported(1, ask, working));
+  app.start();
+  state.shells.set("one", reported(2, ask, working));
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(sent()).toEqual([]);
 });
 
 it("asks at once while subagents work, and again only for something new", async () => {

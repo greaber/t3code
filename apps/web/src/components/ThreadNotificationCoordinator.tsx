@@ -374,6 +374,8 @@ export function startThreadNotifications(
     // It passed while the threads were read, so it notifies nobody who subscribes now.
     if (deadline.getSnapshot()) queueMicrotask(entry.reobserve);
     for (const [prior, state] of changed) {
+      // The first sighting never notifies, so a run that ends with the same news has nothing new.
+      if (!prior && state.news) entry.told.set(state.thread.id, state.news.key);
       // Auto-settlement on merge uses the last activity time. It does not mean the result was read.
       const acknowledged =
         state.completedAt !== null &&
@@ -382,7 +384,9 @@ export function startThreadNotifications(
             Date.parse(state.thread.settledAt ?? "") !== state.completedAt));
       entry.gate.observe(state.thread.id, prior, state, {
         archived: state.thread.archivedAt !== null,
-        quiet: state.raw.latestRunStopRequested === true || acknowledged,
+        quiet:
+          (state.raw.latestRunStopRequested === true && state.news?.kind !== "overdue") ||
+          acknowledged,
         snoozed: isSnoozedForNotification(state.thread, state.completedAt, now),
       });
     }
