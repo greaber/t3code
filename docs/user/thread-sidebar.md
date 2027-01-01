@@ -39,7 +39,7 @@ When a thread no longer needs you, **Next** offers the one at the top of the lis
 
 On web, desktop and native Android, a card says what its thread wants from you and waits for, so you can often skip opening it:
 
-- **A question**, or something only you can do. Sending any message in the thread clears it. If you answered only part of it, the agent asks for the rest again.
+- **For you**: a question, or something only you can do. Sending any message in the thread clears it. If you answered only part of it, the agent asks for the rest again.
 - **Waiting for** what has to happen before the agent carries on by itself. If that takes longer than the agent expected, the card says **Overdue** and the thread returns to **Inbox**. An answer you haven't read stays in **Inbox** too.
 - **Follow-up**: an optional next step the agent recommends.
 - **Ready to settle**: everything you asked for is done, and the agent has nothing to add.

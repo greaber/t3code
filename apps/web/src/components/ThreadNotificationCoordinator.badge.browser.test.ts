@@ -417,7 +417,10 @@ it.each([
   state.shells.set("one", reported(1, inboxStatus));
   vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
   const { asks = [], followUps = [] } = inboxStatus as Partial<OrchestrationV2InboxStatus>;
-  const lines = [...asks, ...followUps.map((text) => `Follow-up: ${text}`)];
+  const lines = [
+    ...asks.map((text) => `For you: ${text}`),
+    ...followUps.map((text) => `Follow-up: ${text}`),
+  ];
   expect(sent()).toEqual([
     [title, ["Test thread", ...(lines.length === 0 ? ["Ready to settle"] : lines)].join("\n")],
   ]);
@@ -431,7 +434,7 @@ it("adds the question a prompt asks", async () => {
   const request = { id: "request", kind: "user_input", createdAt: SHELL_NOW };
   const pendingRuntimeRequest = { ...request, questions: ["Which region?"] };
   state.shells.set("one", reported(1, {}, { status: "running", pendingRuntimeRequest }));
-  expect(sent()).toEqual([["Input needed", "Test thread\nWhich region?"]]);
+  expect(sent()).toEqual([["Input needed", "Test thread\nFor you: Which region?"]]);
 });
 
 it("adds the question a side chat asks through its parent", async () => {
@@ -443,7 +446,7 @@ it("adds the question a side chat asks through its parent", async () => {
   ]);
   registry.set(childShellAtom, { ...child, pendingQuestions: ["Which region?"] });
   registry.set(requestsAtom, new Map([["thread", "user_input"]]));
-  expect(sent()[0]).toEqual(["Input needed", "Side chat (in Test thread)\nWhich region?"]);
+  expect(sent()[0]).toEqual(["Input needed", "Side chat (in Test thread)\nFor you: Which region?"]);
 });
 
 it("names the wait that just ran out first, on a notification Windows keeps", async () => {
@@ -456,9 +459,9 @@ it("names the wait that just ran out first, on a notification Windows keeps", as
   state.shells.set("one", reported(1, { asks: ["Which order?"], waitingFor: [wait, review] }));
   vi.advanceTimersByTime(3 * 60 * 60_000);
   expect(sent()).toEqual([
-    ["Input needed", "Test thread\nWhich order?"],
-    ["Overdue", "Test thread\nOverdue: the fix\nWhich order?"],
-    ["Overdue", "Test thread\nOverdue: a review\nWhich order?\nOverdue: the fix"],
+    ["Input needed", "Test thread\nFor you: Which order?"],
+    ["Overdue", "Test thread\nOverdue: the fix\nFor you: Which order?"],
+    ["Overdue", "Test thread\nOverdue: a review\nFor you: Which order?\nOverdue: the fix"],
   ]);
   expect(TestNotification.sent.map(({ options }) => options.requireInteraction)).toEqual([
     true,

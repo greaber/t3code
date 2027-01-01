@@ -312,13 +312,13 @@ class ThreadStopsTest {
     @Test fun theAlertSaysWhatTheCardSays() {
         fun reason(thread: ThreadListRow) = order.arrange(listOf(thread), routes, routes.activeIds, 60_000).rows.single().stopReason()
         val asks = InboxStatus(asks = listOf("Which order?", "And when?"), followUps = listOf("clearer errors"), askedAt = 1)
-        assertEquals("Which order?\nAnd when?\nFollow-up: clearer errors", reason(done(1).says(asks)))
+        assertEquals("For you: Which order?\nFor you: And when?\nFollow-up: clearer errors", reason(done(1).says(asks)))
         assertEquals("Overdue: the import fix", reason(done(1).says(wait)))
         val later = InboxStatus.Wait("a review", 90_000)
         assertEquals("Overdue: the import fix\nFollow-up: clearer errors\nWaiting for: a review",
             reason(done(1).says(InboxStatus(waitingFor = listOf(later) + wait.waitingFor, followUps = listOf("clearer errors")))))
         val both = InboxStatus(asks = listOf("Which order?"), askedAt = 1, waitingFor = wait.waitingFor + InboxStatus.Wait("a review", 55_000))
-        assertEquals("the wait that just ran out comes first", "Overdue: a review\nWhich order?\nOverdue: the import fix", reason(done(1).says(both)))
+        assertEquals("the wait that just ran out comes first", "Overdue: a review\nFor you: Which order?\nOverdue: the import fix", reason(done(1).says(both)))
         assertEquals("only an answer", "Ready for review\nWaiting for: a review", reason(done(1).says(InboxStatus(waitingFor = listOf(later)))))
         assertEquals("Ready to settle", reason(done(1).says(InboxStatus())))
         assertEquals("its agent said nothing", "Ready for review · Settle or follow up", reason(done(1)))

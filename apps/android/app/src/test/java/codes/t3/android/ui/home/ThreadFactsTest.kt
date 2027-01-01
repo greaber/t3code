@@ -37,7 +37,7 @@ class ThreadFactsTest {
     @Test fun eachFactGetsItsOwnLineInOrderAndAMissedWaitIsOverdue() {
         assertEquals(
             listOf(
-                ThreadFact(Kind.Ask, "Which problems first?"),
+                ThreadFact(Kind.Ask, "For you: Which problems first?"),
                 ThreadFact(Kind.Waiting, "Waiting for 2 agents and 4 pull requests"),
                 ThreadFact(Kind.Waiting, "Waiting for: npm test"),
                 ThreadFact(Kind.Waiting, "Waiting for: the import fix"),
@@ -46,7 +46,7 @@ class ThreadFactsTest {
             ),
             arrange(row.says(report, HeldWork(2, 4, listOf("npm test")))).rows.single().facts,
         )
-        assertEquals("a running thread doesn't wait", listOf("Which problems first?", "Follow-up: clearer errors"),
+        assertEquals("a running thread doesn't wait", listOf("For you: Which problems first?", "Follow-up: clearer errors"),
             lines(row.copy(status = "running").says(report)))
     }
 
@@ -56,7 +56,7 @@ class ThreadFactsTest {
         val question = asked.copy(hasPendingRequest = true, pendingRequestKind = "user_input",
             sidebar = asked.sidebar.copy(questions = listOf("Which region?", "Keep the old data?"), questionAt = 800))
         val card = arrange(question).rows.single()
-        assertEquals(listOf("Which region?", "Keep the old data?", "Which problems first?").map { ThreadFact(Kind.Ask, it) }, card.facts)
+        assertEquals(listOf("Which region?", "Keep the old data?", "Which problems first?").map { ThreadFact(Kind.Ask, "For you: $it") }, card.facts)
         assertEquals("the question's own time places it", 800L, card.timestamp)
     }
 

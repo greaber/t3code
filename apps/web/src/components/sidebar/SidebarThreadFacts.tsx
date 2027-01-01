@@ -25,7 +25,12 @@ const FACT_LOOKS = {
 export function inboxFactText(fact: ThreadInboxFact, resolve: MessageResolver): string {
   switch (fact.kind) {
     case "ask":
-      return fact.text;
+      return resolve(
+        msg("For you: {what}", {
+          what: fact.text,
+          $context: "a question an agent asks the user, or something only the user can do",
+        }),
+      );
     case "waiting":
       return resolve(msg("Waiting for: {what}", { what: fact.text }));
     case "overdue":
