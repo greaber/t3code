@@ -523,17 +523,24 @@ it.each([
   expect(sent()).toEqual([["Overdue", "Test thread\nOverdue: the fix"]]);
 });
 
-it("doesn't repeat a question that was open when the app started", async () => {
-  await using app = setup();
-  using _timers = fakeTimers();
-  const ask = { asks: ["Which order?"], askedAt: "2026-09-13T07:00:01.000Z" };
-  const working = { pendingBackgroundTasks: [{ taskId: "task", kind: "subagent" }] };
-  state.shells.set("one", reported(1, ask, working));
-  app.start();
-  state.shells.set("one", reported(2, ask, working));
-  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
-  expect(sent()).toEqual([]);
-});
+it.each(["was open when the app started", "the user has read"])(
+  "doesn't repeat a question that %s",
+  async (known) => {
+    await using app = setup();
+    using _timers = fakeTimers();
+    const ask = { asks: ["Which order?"], askedAt: "2026-09-13T07:00:01.000Z" };
+    const working = {
+      pendingBackgroundTasks: [{ taskId: "task", kind: "subagent" }],
+      lastVisitedAt: DateTime.makeUnsafe("2026-09-13T07:00:01.500Z"),
+    };
+    if (known === "the user has read") app.start();
+    state.shells.set("one", reported(1, ask, working));
+    if (known === "was open when the app started") app.start();
+    state.shells.set("one", reported(2, ask, working));
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+    expect(sent()).toEqual([]);
+  },
+);
 
 it("asks at once while subagents work, and again only for something new", async () => {
   await using app = setup();
