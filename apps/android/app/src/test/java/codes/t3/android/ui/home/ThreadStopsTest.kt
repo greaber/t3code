@@ -216,6 +216,29 @@ class ThreadStopsTest {
         assertEquals(listOf("root"), delivered)
     }
 
+    @Test fun aQuestionStillAlertsIfTheStatusArrivesBeforeTheRestOfTheRow() {
+        see(0, running)
+        see(900, asking(1_000) { copy(completedAt = null) })
+        for (now in listOf(1_000L, 9_000L)) see(now, asking(1_000))
+        assertEquals(listOf("root"), delivered)
+    }
+
+    @Test fun aQuestionBehindAnotherRequestStillAlertsOnceThatIsGone() {
+        val guest = asking(1_000) { copy(hasGuestRequest = true) }.copy(threadId = "guest")
+        val approval = asking(1_000).copy(threadId = "approval", hasPendingRequest = true, pendingRequestKind = "command_approval")
+        val parent = asking(1_000).copy(threadId = "parent")
+        val child = running.copy(threadId = "child", isSubagent = true, hasPendingRequest = true, pendingRequestKind = "command_approval",
+            sidebar = SidebarInfo(parentThreadId = "parent", sidebarStatus = "running", childRunLive = true))
+        see(0, *listOf("guest", "approval", "parent").map { running.copy(threadId = it) }.toTypedArray())
+        for (now in listOf(1_000L, 9_000L)) see(now, guest, approval, parent, child)
+        assertTrue(delivered.isEmpty())
+        for (now in listOf(10_000L, 19_000L)) {
+            see(now, *listOf("guest", "approval", "parent").map { asking(10_000).copy(threadId = it) }.toTypedArray())
+        }
+        assertEquals(setOf("guest", "approval", "parent"), delivered.toSet())
+        assertEquals(3, delivered.size)
+    }
+
     @Test fun aQuestionInTheCachedListIsNotRepeatedAfterAStart() {
         see(0, asking(1_000), connected = emptySet())
         for (now in listOf(2_000L, 9_000L)) see(now, asking(1_000))

@@ -43,9 +43,19 @@ private val SidebarRow.lines: List<String>
 /** Changes when the user is asked something or a wait runs out, even in the same words as before. */
 private data class News(val asks: List<String>?, val followUps: List<String>?, val askedAt: Long?, val overdueAt: Long?)
 
-/** From what the agent recorded, because a snoozed card has no lines. Null until the run has ended. */
+/** A request with an alert of its own, which doesn't say what the thread's agent recorded. */
+private val SidebarRow.hasRequest
+    get() = thread.hasPendingRequest && thread.pendingRequestKind != "auth_refresh" ||
+        childRequest || thread.sidebar.hasGuestRequest == true
+
+/**
+ * From what the agent recorded, because a snoozed card has no lines. Null while the user can't know it from
+ * an alert yet: until the run has ended, and while a request comes first. The status can arrive before the
+ * rest of the thread's row, so it alone doesn't tell that the run has ended.
+ */
 private val SidebarRow.news: News?
-    get() = thread.sidebar.inboxStatus.takeIf { thread.status == "completed" }
+    get() = thread.sidebar.inboxStatus
+        .takeIf { thread.status == "completed" && thread.sidebar.completedAt != null && !hasRequest }
         ?.let { News(it.asks, it.followUps, it.askedAt, overdueAt) }
 
 private fun SidebarRow.stopSilenced(end: Long): Boolean {
@@ -57,9 +67,7 @@ private fun SidebarRow.stopSilenced(end: Long): Boolean {
     // A new ask ends the snooze, so its run is news.
     val snoozed = shelf == Shelf.Snoozed || info.snoozedUntil != null &&
         end < info.snoozedUntil && end >= snoozedAt && (info.inboxStatus?.askedAt ?: 0L) <= snoozedAt
-    return nested || shelf == Shelf.Archived || acknowledged || snoozed ||
-        thread.hasPendingRequest && thread.pendingRequestKind != "auth_refresh" ||
-        childRequest || info.hasGuestRequest == true
+    return nested || shelf == Shelf.Archived || acknowledged || snoozed || hasRequest
 }
 
 /** Says what the thread's card says, one line each. Android shows only the first until the user expands it. */
