@@ -1849,7 +1849,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     contextDragRef.current = null;
     dragScrollRef.current = null;
     endThreadContextDrag();
-    if (started && !contextOnly) {
+    if (started && contextOnly === false) {
       listMotionRef.current?.release();
       setDragState(null);
     }
