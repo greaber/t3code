@@ -1,5 +1,5 @@
 diff --git a/dist/NodeChildProcessSpawner.d.ts b/dist/NodeChildProcessSpawner.d.ts
-index ac7b044..0ad793f 100644
+index ac7b044..eff007a 100644
 --- a/dist/NodeChildProcessSpawner.d.ts
 +++ b/dist/NodeChildProcessSpawner.d.ts
 @@ -35,6 +35,8 @@
@@ -31,8 +31,19 @@ index ac7b044..0ad793f 100644
  declare const ProxyProcess_base: Context.ServiceClass<ProxyProcess, "@effect/platform-node/NodeChildProcessSpawner/ProxyProcess", {
      readonly currentPid: Effect.Effect<Option.Option<ProcessId>>;
  }>;
+@@ -145,8 +160,8 @@ export declare class ProxyProcess extends ProxyProcess_base {
+  *   command has already exited and its ID has been reused. On a
+  *   single-command handle `kill` then fails with a `PlatformError`. A
+  *   pipeline handle's `kill` ignores the failures of its commands, so it
+- *   succeeds. Scope release does not signal these commands, so they keep
+- *   running.
++ *   succeeds. Scope release closes their pipes without signalling the PID.
++ *   Unreferenced commands retain their pipes.
+  * - Every call creates a separate layer, with its own proxy process. Keep the
+  *   result in one constant to share a proxy process.
+  * - The socket path under `os.tmpdir()` must fit the platform limit of about
 diff --git a/dist/NodeChildProcessSpawner.js b/dist/NodeChildProcessSpawner.js
-index 0257098..f166bc3 100644
+index 0257098..5080789 100644
 --- a/dist/NodeChildProcessSpawner.js
 +++ b/dist/NodeChildProcessSpawner.js
 @@ -88,20 +88,36 @@ const isProcessAlive = (command, childProcess) => {
@@ -85,7 +96,52 @@ index 0257098..f166bc3 100644
            if (error) {
              resume(Effect.fail(toPlatformError("kill", toError(error), command)));
            } else {
-@@ -813,6 +829,7 @@ export class ProxyProcess extends /*#__PURE__*/Context.Service()("@effect/platfo
+@@ -500,20 +516,21 @@ const makeWith = /*#__PURE__*/Effect.fnUntraced(function* (prepareSpawn) {
+           const env = resolveEnvironment(cmd.options);
+           const stdio = buildStdioArray(stdinConfig, stdoutConfig, stderrConfig, resolvedAdditionalFds);
+           const releaseProcess = Effect.fnUntraced(function* (childProcess, exitSignal) {
+-            // A child whose exit status can no longer be observed may have exited
+-            // and its ID been reused, so it is left alone. An unref'ed child and its
+-            // process group are no longer owned by the scope.
+-            if (childProcess.lost === true || !isReferenced) {
+-              return;
+-            }
+-            if (Deferred.isDoneUnsafe(exitSignal)) {
+-              // Only a lost child fails its exit signal
+-              const [code] = yield* Effect.orDie(Deferred.await(exitSignal));
+-              if ((code === 0 || Predicate.isNull(code)) && !ownsProcessGroup(cmd)) {
+-                return;
++            if (!isReferenced) return;
++            // A lost PID may already be reused. Only the pipes still belong to us.
++            if (childProcess.lost !== true) {
++              if (Deferred.isDoneUnsafe(exitSignal)) {
++                const [code] = yield* Effect.orDie(Deferred.await(exitSignal));
++                if ((code === 0 || Predicate.isNull(code)) && !ownsProcessGroup(cmd)) {
++                  return;
++                }
+               }
++              yield* Effect.ignore(terminateProcessGroup(cmd, childProcess, exitSignal, cmd.options));
++            }
++            // The launcher can also disappear while we wait for termination.
++            if (childProcess.lost === true) {
++              for (const pipe of childProcess.stdio) pipe?.destroy();
+             }
+-            yield* Effect.ignore(terminateProcessGroup(cmd, childProcess, exitSignal, cmd.options));
+           });
+           const spawnProcess = yield* prepareSpawn;
+           // The input feeders run in a standalone scope, so a failed spawn leaves
+@@ -779,8 +796,8 @@ export class ProxyProcess extends /*#__PURE__*/Context.Service()("@effect/platfo
+  *   command has already exited and its ID has been reused. On a
+  *   single-command handle `kill` then fails with a `PlatformError`. A
+  *   pipeline handle's `kill` ignores the failures of its commands, so it
+- *   succeeds. Scope release does not signal these commands, so they keep
+- *   running.
++ *   succeeds. Scope release closes their pipes without signalling the PID.
++ *   Unreferenced commands retain their pipes.
+  * - Every call creates a separate layer, with its own proxy process. Keep the
+  *   result in one constant to share a proxy process.
+  * - The socket path under `os.tmpdir()` must fit the platform limit of about
+@@ -813,6 +830,7 @@ export class ProxyProcess extends /*#__PURE__*/Context.Service()("@effect/platfo
   * @category layers
   * @since 4.1.6
   */
