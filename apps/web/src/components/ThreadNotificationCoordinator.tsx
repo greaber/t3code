@@ -7,6 +7,7 @@ import {
 } from "@t3tools/client-runtime/state/models";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import type { AnyRouter } from "@tanstack/react-router";
+import { deadlineStore } from "@t3tools/client-runtime/clock";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import type { EnvironmentId, OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
 import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -14,6 +15,7 @@ import type { ClientSettings } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
 import type { AtomRegistry } from "effect/reactivity";
 import {
+  AlarmClockIcon,
   CircleAlertIcon,
   CircleCheckIcon,
   MessageCircleQuestionIcon,
@@ -35,10 +37,13 @@ import {
 } from "../threadNotifications";
 import { resolveBackgroundThreadRequest } from "./backgroundThreadAnnouncement";
 import { resolveSidebarThreadStatus, type SidebarThreadStatus } from "./Sidebar.logic";
+import { inboxFactText } from "./sidebar/SidebarThreadFacts";
 import {
   createThreadNotificationGate,
   isSnoozedForNotification,
   threadNeedsNotificationAttention,
+  threadNews,
+  type ThreadNews,
   type ThreadNotificationKind,
   type ThreadNotificationObservation,
 } from "./ThreadNotificationCoordinator.logic";
@@ -50,6 +55,9 @@ interface NotificationState extends ThreadNotificationObservation {
   readonly remoteWorking: boolean;
   readonly thread: EnvironmentThreadShell;
   readonly status: SidebarThreadStatus;
+  readonly news: ThreadNews | null;
+  /** When the next wait the thread reported runs out, which no shell update announces. */
+  readonly nextDeadline: number | null;
 }
 
 type ToastId = ReturnType<typeof toastManager.add>;
@@ -58,6 +66,10 @@ interface WatchedEnvironment {
   unsubscribe: () => void;
   previous: Map<ThreadId, NotificationState>;
   reconnecting: boolean;
+  /** The news each thread's last notification gave. */
+  readonly told: Map<ThreadId, string>;
+  stopDeadline: () => void;
+  readonly reobserve: () => void;
   readonly gate: ReturnType<typeof createThreadNotificationGate<ThreadId>>;
 }
 
@@ -137,7 +149,9 @@ export function startThreadNotifications(
     state: NotificationState,
     kind: ThreadNotificationKind,
   ) => {
-    const { thread, status } = state;
+    const { thread, status, news } = state;
+    // A run that ended with a question is still a completion to the system, but asks for the user.
+    const needsUser = kind === "input" || (news !== null && news.kind !== "completed");
     if (
       registry
         .get(environmentThreadShells.hiddenThreadKeysAtom)
@@ -146,8 +160,10 @@ export function startThreadNotifications(
       return;
     const { notificationMode: mode, inAppNotificationsEnabled } = getClientSettings();
     const active = activeThread();
-    const title =
-      kind === "completion"
+    const overdue = news?.kind === "overdue";
+    const title = overdue
+      ? m(msg("Overdue", { $context: "a thread still waits for something that is late" }))
+      : !needsUser
         ? m(msg("Thread completed"))
         : status === "approval"
           ? m(msg("Approval needed"))
@@ -182,8 +198,15 @@ export function startThreadNotifications(
     const target = requester
       ? { environmentId: requester.environmentId, threadId: requester.id }
       : { environmentId, threadId: thread.id };
+    // The child inputs above keep an old question, because rows only need to know that there is one.
+    const asking = requester
+      ? registry.get(environmentThreadShells.threadShellAtom(target))
+      : thread;
+    const lines =
+      news?.facts.map((fact) => inboxFactText(fact, m)) ??
+      (status === "input" ? (asking?.pendingQuestions ?? []) : []);
     if (hasNotificationSound(mode)) {
-      void playNotificationSound(kind, () =>
+      void playNotificationSound(needsUser ? "input" : "completion", () =>
         hasNotificationSound(getClientSettings().notificationMode),
       );
     }
@@ -196,23 +219,36 @@ export function startThreadNotifications(
       const toastKey = threadKey({ environmentId, threadId: thread.id });
       const toastId: ToastId = toastManager.add({
         onRemove: (): void => forgetToast(toastKey, toastId),
-        type: kind === "completion" ? "success" : status === "failed" ? "error" : "warning",
+        type: !needsUser ? "success" : status === "failed" ? "error" : "warning",
         title,
-        description: body,
+        description:
+          lines.length === 0 ? (
+            body
+          ) : (
+            <>
+              {body}
+              {lines.map((line) => (
+                <span key={line} className="mt-1 block">
+                  {line}
+                </span>
+              ))}
+            </>
+          ),
         data: {
           hideCopyButton: true,
-          leadingIcon:
-            kind === "completion" ? (
-              <CircleCheckIcon aria-hidden className="size-4 text-success-foreground" />
-            ) : status === "approval" ? (
-              <ShieldQuestionIcon aria-hidden className="size-4 text-warning-foreground" />
-            ) : status === "limited" ? (
-              <CircleAlertIcon aria-hidden className="size-4 text-warning-foreground" />
-            ) : status === "failed" ? (
-              <CircleAlertIcon aria-hidden className="size-4 text-destructive-foreground" />
-            ) : (
-              <MessageCircleQuestionIcon aria-hidden className="size-4 text-info-foreground" />
-            ),
+          leadingIcon: overdue ? (
+            <AlarmClockIcon aria-hidden className="size-4 text-warning-foreground" />
+          ) : !needsUser ? (
+            <CircleCheckIcon aria-hidden className="size-4 text-success-foreground" />
+          ) : status === "approval" ? (
+            <ShieldQuestionIcon aria-hidden className="size-4 text-warning-foreground" />
+          ) : status === "limited" ? (
+            <CircleAlertIcon aria-hidden className="size-4 text-warning-foreground" />
+          ) : status === "failed" ? (
+            <CircleAlertIcon aria-hidden className="size-4 text-destructive-foreground" />
+          ) : (
+            <MessageCircleQuestionIcon aria-hidden className="size-4 text-info-foreground" />
+          ),
         },
         actionProps: {
           children: m(msg("Open thread")),
@@ -234,7 +270,7 @@ export function startThreadNotifications(
       return;
     try {
       const notification = new Notification(title, {
-        body,
+        body: [body, ...lines].join("\n"),
         tag: threadNotificationTag(environmentId, thread.id),
         silent: true,
         // Windows drops clicks after a toast moves into Notification Center.
@@ -266,6 +302,7 @@ export function startThreadNotifications(
     const delegatedUnderParent = registry.get(environmentThreadShells.delegatedUnderParentAtom);
     const remoteWork = registry.get(environmentThreadShells.remoteWorkAtom);
     const changed: Array<[NotificationState | undefined, NotificationState]> = [];
+    const now = Date.now();
     for (const rawThread of threads) {
       if (
         isShownUnderParent(
@@ -282,6 +319,7 @@ export function startThreadNotifications(
       if (
         !entry.reconnecting &&
         prior?.raw === rawThread &&
+        (prior.nextDeadline === null || prior.nextDeadline > now) &&
         prior.remoteWorking === remoteWorking &&
         prior.subagentRequest === subagentRequest
       ) {
@@ -308,11 +346,14 @@ export function startThreadNotifications(
         : requestId !== null
           ? `${status}:${requestId}`
           : `${thread.latestRun?.runId ?? ""}:${status}`;
-      const settled =
-        ((status === "ready" && thread.latestRun?.status === "completed") ||
-          (failedStop && needsAttention)) &&
-        !remoteWorking &&
-        !monitorHoldsWakeCompletion(rawThread);
+      const failure =
+        failedStop && needsAttention && !remoteWorking && !monitorHoldsWakeCompletion(rawThread);
+      // As in the sidebar, its own background work outranks work it delegated elsewhere.
+      const delegated = { ...thread, remoteWorking: remoteWorking && status === "ready" };
+      const news = needsAttention ? null : threadNews(delegated, status, now);
+      const deadlines = (thread.inboxStatus?.waitingFor ?? [])
+        .map(({ until }) => Date.parse(until))
+        .filter((until) => until > now);
       const state = {
         raw: rawThread,
         subagentRequest,
@@ -321,7 +362,9 @@ export function startThreadNotifications(
         attention,
         requestId,
         remoteWorking,
-        completedAt: settled ? completedAt : null,
+        news,
+        nextDeadline: deadlines.length === 0 ? null : Math.min(...deadlines),
+        completedAt: failure ? completedAt : (news?.at ?? null),
       };
       next.set(thread.id, state);
       changed.push([prior, state]);
@@ -329,7 +372,13 @@ export function startThreadNotifications(
     entry.reconnecting = false;
     entry.previous = next;
     entry.gate.retain(new Set(next.keys()));
-    const now = Date.now();
+    for (const threadId of entry.told.keys()) if (!next.has(threadId)) entry.told.delete(threadId);
+    entry.stopDeadline();
+    const nextDeadline = Math.min(...[...next.values()].map((s) => s.nextDeadline ?? Infinity));
+    const deadline = deadlineStore(nextDeadline);
+    entry.stopDeadline = deadline.subscribe(entry.reobserve);
+    // It passed while the threads were read, so it notifies nobody who subscribes now.
+    if (deadline.getSnapshot()) queueMicrotask(entry.reobserve);
     for (const [prior, state] of changed) {
       // Auto-settlement on merge uses the last activity time. It does not mean the result was read.
       const acknowledged =
@@ -337,11 +386,18 @@ export function startThreadNotifications(
         (Date.parse(state.thread.lastVisitedAt ?? "") >= state.completedAt ||
           (state.thread.settledOverride === "settled" &&
             Date.parse(state.thread.settledAt ?? "") !== state.completedAt));
-      entry.gate.observe(state.thread.id, prior, state, {
+      const silence = {
         archived: state.thread.archivedAt !== null,
-        quiet: state.raw.latestRunStopRequested === true || acknowledged,
+        quiet:
+          (state.raw.latestRunStopRequested === true && state.news?.kind !== "overdue") ||
+          acknowledged,
         snoozed: isSnoozedForNotification(state.thread, state.completedAt, now),
-      });
+      };
+      // The user saw this news or set it aside, so a later run that ends with it has nothing new.
+      if (state.news && (!prior || silence.archived || silence.quiet || silence.snoozed)) {
+        entry.told.set(state.thread.id, state.news.key);
+      }
+      entry.gate.observe(state.thread.id, prior, state, silence);
     }
   };
 
@@ -349,12 +405,23 @@ export function startThreadNotifications(
     const entry: WatchedEnvironment = {
       previous: new Map(),
       reconnecting: false,
+      told: new Map(),
+      stopDeadline: () => {},
+      reobserve: () => {
+        if (threads !== null) observeThreads(environmentId, entry, threads);
+      },
       unsubscribe: () => {},
       gate: createThreadNotificationGate<ThreadId>((threadId, kind) => {
         const state = entry.previous.get(threadId);
         if (!state) return;
-        const failure = state.status === "failed" || state.status === "limited";
-        present(environmentId, state, failure ? "input" : kind);
+        const { news, status } = state;
+        if (news !== null && kind === "completion") {
+          const told = entry.told.get(threadId);
+          entry.told.set(threadId, news.key);
+          // Each subagent that returns ends another run, which repeats the same question.
+          if (news.background && told === news.key) return;
+        }
+        present(environmentId, state, status === "failed" || status === "limited" ? "input" : kind);
       }),
     };
     let threads: ReadonlyArray<OrchestrationV2ThreadShell> | null = null;
@@ -371,26 +438,29 @@ export function startThreadNotifications(
         }
         entry.reconnecting = true;
         entry.gate.pause();
+        entry.stopDeadline();
       },
       { immediate: true },
     );
-    const reobserve = () => {
-      if (threads !== null) observeThreads(environmentId, entry, threads);
-    };
     const unsubscribeRequests = registry.subscribe(
       environmentThreadShells.pendingSubagentRequestsAtom(environmentId),
-      reobserve,
+      entry.reobserve,
     );
-    const unsubscribeWork = registry.subscribe(environmentThreadShells.remoteWorkAtom, reobserve);
+    const unsubscribeWork = registry.subscribe(
+      environmentThreadShells.remoteWorkAtom,
+      entry.reobserve,
+    );
     const unsubscribeDelegated = registry.subscribe(
       environmentThreadShells.delegatedUnderParentAtom,
-      reobserve,
+      entry.reobserve,
     );
     entry.unsubscribe = () => {
       unsubscribeShell();
       unsubscribeRequests();
       unsubscribeWork();
       unsubscribeDelegated();
+      threads = null;
+      entry.stopDeadline();
       entry.gate.clear();
     };
     return entry;

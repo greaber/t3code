@@ -1,5 +1,5 @@
 import type { AnyRouter } from "@tanstack/react-router";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, type OrchestrationV2InboxStatus } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { Atom, AtomRegistry } from "effect/reactivity";
@@ -52,6 +52,7 @@ vi.mock(import("../state/threads"), async (original) => {
       ...actual.environmentThreadShells,
       pendingSubagentRequestsAtom: (() => requestsAtom) as never,
       childThreadInputsAtom: (() => childInputsAtom) as never,
+      threadShellAtom: (() => childShellAtom) as never,
       get remoteWorkAtom() {
         return remoteWorkAtom as never;
       },
@@ -86,6 +87,7 @@ const shellAtom = Atom.family((_id: string) => Atom.make<unknown>(null));
 const environmentIdsAtom = Atom.make<ReadonlyArray<string>>([]);
 const requestsAtom = Atom.make<ReadonlyMap<string, string>>(new Map());
 const childInputsAtom = Atom.make<ReadonlyArray<unknown>>([]);
+const childShellAtom = Atom.make<unknown>(null);
 const remoteWorkAtom = Atom.make<ReadonlySet<string>>(new Set<string>());
 const noDelegatedAtom = Atom.make<ReadonlySet<string>>(new Set<string>());
 state.shells = { set: (id, value) => registry.set(shellAtom(id), value) };
@@ -377,6 +379,189 @@ it.each(["auto", "manual", "read"])(
     expect(TestNotification.sent).toHaveLength(action === "auto" ? 1 : 0);
   },
 );
+
+const status = { asks: [], waitingFor: [], followUps: [], askedAt: null };
+/** A thread whose run ended at the given second, with what its agent recorded for the inbox. */
+const reported = (
+  second: number,
+  inboxStatus: Partial<OrchestrationV2InboxStatus>,
+  fields: Record<string, unknown> = {},
+) => {
+  const completedAt = `2026-09-13T07:00:${String(second).padStart(2, "0")}.000Z`;
+  const latestTurn = { turnId: `turn-${second}`, state: "completed", completedAt };
+  return {
+    status: "live",
+    snapshot: Option.some({
+      threads: [
+        {
+          ...toV2ThreadShell({ ...thread, latestTurn }),
+          inboxStatus: { ...status, ...inboxStatus },
+          ...fields,
+        },
+      ],
+    }),
+  };
+};
+const sent = () => TestNotification.sent.map(({ title, options }) => [title, options.body]);
+const wait = { what: "the fix", until: "2026-09-13T08:00:00.000Z" };
+
+it.each([
+  ["asks", { asks: ["Which order?", "And when?"], followUps: ["Tidy up"] }, "Input needed"],
+  ["recommends something", { followUps: ["Tidy up"] }, "Thread completed"],
+  ["is done", {}, "Thread completed"],
+])("says what the card says when a thread %s", async (_, inboxStatus, title) => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  state.mode = "notifications-and-sound";
+  app.start();
+  state.shells.set("one", reported(1, inboxStatus));
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  const { asks = [], followUps = [] } = inboxStatus as Partial<OrchestrationV2InboxStatus>;
+  const lines = [...asks, ...followUps.map((text) => `Follow-up: ${text}`)];
+  expect(sent()).toEqual([
+    [title, ["Test thread", ...(lines.length === 0 ? ["Ready to settle"] : lines)].join("\n")],
+  ]);
+  const sound = title === "Input needed" ? "input" : "completion";
+  expect(state.sound).toHaveBeenCalledWith(sound, expect.any(Function));
+});
+
+it("adds the question a prompt asks", async () => {
+  await using app = setup();
+  app.start();
+  const request = { id: "request", kind: "user_input", createdAt: SHELL_NOW };
+  const pendingRuntimeRequest = { ...request, questions: ["Which region?"] };
+  state.shells.set("one", reported(1, {}, { status: "running", pendingRuntimeRequest }));
+  expect(sent()).toEqual([["Input needed", "Test thread\nWhich region?"]]);
+});
+
+it("adds the question a side chat asks through its parent", async () => {
+  await using app = setup();
+  app.start();
+  const child = { environmentId: "one", id: "side", title: "Side chat", hasPendingUserInput: true };
+  registry.set(childInputsAtom, [
+    { ...child, lineage: { sideChat: true }, pendingQuestions: ["An answered one?"] },
+  ]);
+  registry.set(childShellAtom, { ...child, pendingQuestions: ["Which region?"] });
+  registry.set(requestsAtom, new Map([["thread", "user_input"]]));
+  expect(sent()[0]).toEqual(["Input needed", "Side chat (in Test thread)\nWhich region?"]);
+});
+
+it("names the wait that just ran out first, on a notification Windows keeps", async () => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  vi.setSystemTime("2026-09-13T07:00:00.000Z");
+  app.start();
+  const review = { what: "a review", until: "2026-09-13T09:00:00.000Z" };
+  state.shells.set("one", reported(1, { asks: ["Which order?"], waitingFor: [wait, review] }));
+  vi.advanceTimersByTime(3 * 60 * 60_000);
+  expect(sent()).toEqual([
+    ["Input needed", "Test thread\nWhich order?"],
+    ["Overdue", "Test thread\nOverdue: the fix\nWhich order?"],
+    ["Overdue", "Test thread\nOverdue: a review\nWhich order?\nOverdue: the fix"],
+  ]);
+  expect(TestNotification.sent.map(({ options }) => options.requireInteraction)).toEqual([
+    true,
+    true,
+    true,
+  ]);
+});
+
+it("stays quiet while a thread only waits, until the wait takes too long", async () => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  vi.setSystemTime("2026-09-13T07:00:00.000Z");
+  app.start();
+  state.shells.set("one", reported(1, { waitingFor: [wait] }));
+  vi.advanceTimersByTime(59 * 60_000);
+  expect(sent()).toEqual([]);
+  vi.advanceTimersByTime(60_000 + RELEASED_COMPLETION_GRACE_MS);
+  expect(sent()).toEqual([["Overdue", "Test thread\nOverdue: the fix"]]);
+  vi.advanceTimersByTime(60 * 60_000);
+  expect(sent()).toHaveLength(1);
+});
+
+it.each([
+  [
+    "a suggested message",
+    { suggestion: { id: "s", headline: "Merge it?", reason: "", drafts: [], order: 1 } },
+  ],
+  [
+    "an unread answer",
+    {
+      latestUserAuthoredRunCompletedAt: DateTime.makeUnsafe("2026-09-13T07:00:01.000Z"),
+      lastVisitedAt: SHELL_NOW,
+    },
+  ],
+])("alerts for %s in a thread that waits", async (_, fields) => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  vi.setSystemTime("2026-09-13T07:00:00.000Z");
+  app.start();
+  state.shells.set("one", reported(1, { waitingFor: [wait] }, fields));
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(sent()).toEqual([["Thread completed", "Test thread"]]);
+});
+
+it.each([
+  ["after the user stopped its run", "2026-09-13T08:00:00.000Z", { latestRunStopRequested: true }],
+  [
+    "while a run went on and subagents still work",
+    "2026-09-13T07:00:00.500Z",
+    { pendingBackgroundTasks: [{ taskId: "task", kind: "subagent" }] },
+  ],
+])("calls a wait overdue that ran out %s", async (_, until, fields) => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  vi.setSystemTime("2026-09-13T07:00:01.000Z");
+  app.start();
+  // A linked machine also works for the second one, whose card shows its own background work.
+  if ("pendingBackgroundTasks" in fields)
+    registry.set(remoteWorkAtom, new Set(["one\u0000thread"]));
+  state.shells.set("one", reported(1, { waitingFor: [{ ...wait, until }] }, fields));
+  vi.advanceTimersByTime(60 * 60_000 + RELEASED_COMPLETION_GRACE_MS);
+  expect(sent()).toEqual([["Overdue", "Test thread\nOverdue: the fix"]]);
+});
+
+it.each(["was open when the app started", "the user has read"])(
+  "doesn't repeat a question that %s",
+  async (known) => {
+    await using app = setup();
+    using _timers = fakeTimers();
+    const ask = { asks: ["Which order?"], askedAt: "2026-09-13T07:00:01.000Z" };
+    const read = known === "the user has read";
+    const working = {
+      pendingBackgroundTasks: [{ taskId: "task", kind: "subagent" }],
+      lastVisitedAt: read ? DateTime.makeUnsafe("2026-09-13T07:00:01.500Z") : null,
+    };
+    if (read) app.start();
+    state.shells.set("one", reported(1, ask, working));
+    if (!read) app.start();
+    state.shells.set("one", reported(2, ask, working));
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+    expect(sent()).toEqual([]);
+  },
+);
+
+it("asks at once while subagents work, and again only for something new", async () => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  app.start();
+  const working = { pendingBackgroundTasks: [{ taskId: "task", kind: "subagent" }] };
+  const steps = [
+    [1, {}, working, 0],
+    [2, { asks: ["Which order?"], askedAt: "2026-09-13T07:00:02.000Z" }, working, 1],
+    // A subagent returned, and its run ended with the same question.
+    [3, { asks: ["Which order?"], askedAt: "2026-09-13T07:00:02.000Z" }, working, 1],
+    [4, { asks: ["Which order?"], askedAt: "2026-09-13T07:00:04.000Z" }, working, 2],
+    [5, { asks: ["Which order?"], askedAt: "2026-09-13T07:00:04.000Z" }, {}, 3],
+  ] as const;
+  for (const [second, inboxStatus, fields, count] of steps) {
+    state.shells.set("one", reported(second, inboxStatus, fields));
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+    expect(sent()).toHaveLength(count);
+  }
+});
 
 it("skips a failure followed by a retry and announces a failure that persists", async () => {
   await using app = setup();
