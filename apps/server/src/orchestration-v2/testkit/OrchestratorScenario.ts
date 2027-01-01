@@ -150,6 +150,8 @@ function commandThreadIds(command: OrchestrationV2Command): ReadonlyArray<Thread
     case "thread.snooze":
     case "thread.unsnooze":
     case "thread.suggestion.dismiss":
+    case "thread.inbox-line.dismiss":
+    case "thread.inbox-line.restore":
     case "thread.auto-settle.set":
     case "thread.pin":
     case "thread.unpin":

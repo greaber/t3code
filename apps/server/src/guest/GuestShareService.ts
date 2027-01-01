@@ -226,8 +226,17 @@ const guestVisibleItem = (item: OrchestrationV2TurnItem) =>
 /** The owner's suggestion and inbox status are about the owner, so a guest gets neither. */
 const withoutOwnerNotes = <T extends OrchestrationV2DomainEvent>(event: T): T =>
   ("suggestion" in event.payload && event.payload.suggestion) ||
-  ("inboxStatus" in event.payload && event.payload.inboxStatus)
-    ? { ...event, payload: { ...event.payload, suggestion: null, inboxStatus: null } }
+  ("inboxStatus" in event.payload && event.payload.inboxStatus) ||
+  ("dismissedInboxLines" in event.payload && event.payload.dismissedInboxLines?.length)
+    ? {
+        ...event,
+        payload: {
+          ...event.payload,
+          suggestion: null,
+          inboxStatus: null,
+          dismissedInboxLines: undefined,
+        },
+      }
     : event;
 
 /** A guest sees that a file changed, never the text of the change, whatever its status. */
@@ -618,7 +627,12 @@ const make = Effect.gen(function* () {
       snapshotSequence: snapshot.snapshotSequence,
       projection: {
         ...snapshot.projection,
-        thread: { ...snapshot.projection.thread, suggestion: null, inboxStatus: null },
+        thread: {
+          ...snapshot.projection.thread,
+          suggestion: null,
+          inboxStatus: null,
+          dismissedInboxLines: undefined,
+        },
         turnItems: snapshot.projection.turnItems.filter(guestVisibleItem).map(withoutFileText),
         visibleTurnItems: snapshot.projection.visibleTurnItems
           .filter((row) => guestVisibleItem(row.item))

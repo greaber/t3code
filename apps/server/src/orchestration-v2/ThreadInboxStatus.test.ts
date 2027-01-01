@@ -31,7 +31,7 @@ const withThread = <E, R>(
     readonly set: (
       input: Partial<ThreadInboxStatusInput>,
     ) => Effect.Effect<
-      void,
+      ReadonlyArray<string>,
       Effect.Error<ReturnType<typeof setThreadInboxStatus>>,
       ThreadManagementService.ThreadManagementService
     >;
@@ -231,6 +231,115 @@ it.effect("undoing a settle or archive brings the asks back, but a wake doesn't"
         followUps: ["Tidy up"],
         askedAt: null,
       });
+    }),
+  ),
+);
+
+const line = (kind: "ask" | "follow-up", text: string) => ({ kind, text });
+
+it.effect("the user takes lines off the card and brings them back", () =>
+  withThread(({ set, shell }) =>
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      let count = 0;
+      const act = (type: "dismiss" | "restore", ...target: Parameters<typeof line>) =>
+        threads
+          .dispatch({
+            type: `thread.inbox-line.${type}`,
+            commandId: CommandId.make(`line:${count++}`),
+            threadId,
+            line: line(...target),
+          })
+          .pipe(Effect.andThen(shell));
+      yield* set({ asks: ["Which order?", "And when?"], followUps: ["Tidy up"] });
+      const before = yield* shell;
+      yield* TestClock.adjust("1 hour");
+
+      assert.deepEqual((yield* act("dismiss", "ask", "Which order?")).inboxStatus, {
+        asks: ["And when?"],
+        waitingFor: [],
+        followUps: ["Tidy up"],
+        askedAt: before.inboxStatus?.askedAt ?? null,
+      });
+      // With its asks gone, the thread no longer needs the user. An unknown line changes nothing.
+      const offer = { asks: [], waitingFor: [], followUps: ["Tidy up"], askedAt: null };
+      assert.deepEqual((yield* act("dismiss", "ask", "And when?")).inboxStatus, offer);
+      const unknown = yield* act("dismiss", "follow-up", "And when?");
+      assert.deepEqual(unknown.inboxStatus, offer);
+      // Nothing is left, but the work it asked about isn't done, so it isn't ready to settle either.
+      assert.isUndefined((yield* act("dismiss", "follow-up", "Tidy up")).inboxStatus);
+
+      // The last one dismissed comes back first, so each returns to its place.
+      yield* act("restore", "follow-up", "Tidy up");
+      yield* act("restore", "ask", "And when?");
+      const after = yield* act("restore", "ask", "Which order?");
+      assert.deepEqual(after.inboxStatus, before.inboxStatus);
+      assert.deepEqual(after.updatedAt, before.updatedAt);
+
+      // Finished work whose last follow-up goes is ready to settle.
+      yield* set({ followUps: ["Tidy up"] });
+      const ready = { asks: [], waitingFor: [], followUps: [], askedAt: null };
+      assert.deepEqual((yield* act("dismiss", "follow-up", "Tidy up")).inboxStatus, ready);
+    }),
+  ),
+);
+
+it.effect("tells the agent once what the user dismissed, and leaves it out until then", () =>
+  withThread(({ set, shell }) =>
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const dismiss = (id: string, ...target: Parameters<typeof line>) =>
+        threads.dispatch({
+          type: "thread.inbox-line.dismiss",
+          commandId: CommandId.make(id),
+          threadId,
+          line: line(...target),
+        });
+      const restore = (id: string, followUp: string) =>
+        threads.dispatch({
+          type: "thread.inbox-line.restore",
+          commandId: CommandId.make(id),
+          threadId,
+          line: line("follow-up", followUp),
+        });
+      assert.deepEqual(yield* set({ asks: ["Which order?"], followUps: ["Tidy up"] }), []);
+      yield* dismiss("one", "ask", "Which order?");
+      yield* dismiss("two", "follow-up", "Tidy up");
+      const again = { asks: ["Which order?"], followUps: ["Tidy up", "Measure"] };
+      assert.deepEqual(yield* set(again), ["Which order?", "Tidy up"]);
+      const { inboxStatus } = yield* shell;
+      assert.deepEqual([inboxStatus?.asks, inboxStatus?.followUps], [[], ["Measure"]]);
+      // It knows now, so listing one again is its choice, and there is nothing left to undo.
+      assert.deepEqual(yield* set(again), []);
+      assert.deepEqual((yield* shell).inboxStatus?.asks, ["Which order?"]);
+      yield* dismiss("three", "ask", "Which order?");
+      yield* dismiss("four", "follow-up", "Tidy up");
+      yield* set({ asks: ["Which order?"] });
+      assert.isUndefined((yield* shell).inboxStatus);
+      // An undo that comes after the agent was told still brings the line back.
+      yield* restore("late-undo", "Tidy up");
+      assert.deepEqual((yield* shell).inboxStatus?.followUps, ["Tidy up"]);
+      // The agent repeats a dismissed ask, and the user dismisses the follow-up beside it.
+      yield* set({ asks: ["Which order?"] });
+      yield* dismiss("again", "ask", "Which order?");
+      yield* set({ asks: ["Which order?"], followUps: ["Tidy up"] });
+      yield* dismiss("last", "follow-up", "Tidy up");
+      assert.isUndefined((yield* shell).inboxStatus);
+      // A line that was dismissed twice comes back for good.
+      yield* set({ followUps: ["Tidy up"] });
+      yield* set({ followUps: ["Tidy up"] });
+      yield* dismiss("once", "follow-up", "Tidy up");
+      yield* set({});
+      yield* restore("first-undo", "Tidy up");
+      yield* dismiss("twice", "follow-up", "Tidy up");
+      yield* restore("second-undo", "Tidy up");
+      assert.deepEqual(yield* set({ followUps: ["Tidy up"] }), []);
+      assert.deepEqual((yield* shell).inboxStatus?.followUps, ["Tidy up"]);
+      // Calling a dismissed ask optional doesn't bring it back either.
+      yield* set({ asks: ["Install the update"] });
+      yield* dismiss("five", "ask", "Install the update");
+      assert.deepEqual(yield* set({ followUps: ["Install the update"] }), ["Install the update"]);
+      assert.deepEqual((yield* shell).inboxStatus?.followUps, []);
     }),
   ),
 );

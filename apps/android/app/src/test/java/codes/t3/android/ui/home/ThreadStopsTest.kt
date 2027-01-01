@@ -237,6 +237,17 @@ class ThreadStopsTest {
         }
     }
 
+    @Test fun aLineTakenOffTheCardIsNoNews() {
+        fun listed(at: Long, asks: List<String>, followUps: List<String> = emptyList()) =
+            asking(at) { copy(inboxStatus = InboxStatus(asks = asks, followUps = followUps, askedAt = 900)) }
+        see(0, running)
+        for (now in listOf(1_000L, 9_000L)) see(now, listed(1_000, listOf("Which order?", "And when?"), listOf("Tidy up")))
+        for (now in listOf(10_000L, 19_000L)) see(now, listed(10_000, listOf("And when?")))
+        assertEquals("a subagent returned after the user dismissed two lines", 1, delivered.size)
+        for (now in listOf(20_000L, 29_000L)) see(now, listed(20_000, listOf("And when?"), listOf("Measure")))
+        assertEquals("a new follow-up", 2, delivered.size)
+    }
+
     @Test fun aFailureDoesNotRepeatTheQuestionAfterwards() {
         see(0, running)
         for (now in listOf(1_000L, 9_000L)) see(now, asking(1_000))

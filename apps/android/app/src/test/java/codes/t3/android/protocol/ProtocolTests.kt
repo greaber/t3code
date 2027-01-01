@@ -514,6 +514,16 @@ class ProtocolTests {
         assertEquals(0L, opened("""${visited(8)},"opens":null"""))
     }
 
+    @Test fun aLineIsDismissedAndBroughtBackByItsOwnText() {
+        val line = InboxLine(InboxLine.Kind.FollowUp, "Tidy up")
+        for ((dismissed, type) in listOf(true to "thread.inbox-line.dismiss", false to "thread.inbox-line.restore")) {
+            val command = T3Commands.setLineDismissed("t", line, dismissed)
+            assertEquals(type, command["type"]!!.jsonPrimitive.content)
+            assertEquals("t", command["threadId"]!!.jsonPrimitive.content)
+            assertEquals(json.parseToJsonElement("""{"kind":"follow-up","text":"Tidy up"}"""), command["line"])
+        }
+    }
+
     @Test fun aWaitingThreadKeepsWhenTheUsersLastMessageWasAnswered() {
         fun answered(fields: String) = T3ProtocolParser.parseThreadShell(
             json.parseToJsonElement("""{"id":"t","createdAt":"1970-01-01T00:00:05.000Z"$fields}""").jsonObject,

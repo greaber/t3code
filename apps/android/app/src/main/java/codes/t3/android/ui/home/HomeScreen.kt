@@ -75,6 +75,7 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -86,6 +87,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -102,6 +104,8 @@ import codes.t3.android.protocol.SnoozePresetSetting
 import codes.t3.android.protocol.snoozeWakeLabel
 import codes.t3.android.protocol.snoozeWakeLabels
 import codes.t3.android.sync.T3SyncManager
+import codes.t3.android.protocol.InboxLine
+import codes.t3.android.ui.thread.DismissedLine
 import codes.t3.android.ui.thread.SettleUndo
 import codes.t3.android.ui.thread.ThreadActions
 import codes.t3.android.ui.thread.ThreadKey
@@ -176,6 +180,25 @@ internal fun HomeScreen(
             }
         } finally {
             if (actions.settleUndo === undo) actions.dismissUndo(undo.key)
+        }
+    }
+
+    val dismissed = actions.dismissed
+    LaunchedEffect(dismissed) {
+        if (dismissed == null) return@LaunchedEffect
+        try {
+            val result = snackbars.showSnackbar(
+                context.getString(R.string.thread_line_dismissed),
+                context.getString(R.string.thread_undo),
+                duration = SnackbarDuration.Short,
+            )
+            if (result == SnackbarResult.ActionPerformed && actions.dismissed === dismissed) {
+                actions.perform("Could not bring the line back.") {
+                    syncManager.setLineDismissed(dismissed.key.environmentId, dismissed.key.threadId, dismissed.line, false)
+                }
+            }
+        } finally {
+            actions.forgetDismissed(dismissed)
         }
     }
 
@@ -592,6 +615,11 @@ internal fun HomeScreen(
                                             syncManager.toggleSettle(thread.environmentId, thread.threadId, settle)
                                         }
                                     },
+                                    onDismissLine = { line ->
+                                        actions.dismissLine(DismissedLine(thread.key, line), onDismissed = { scope.isActive }) {
+                                            syncManager.setLineDismissed(thread.environmentId, thread.threadId, line, true)
+                                        }
+                                    },
                                     snoozePresets = syncManager.snoozePresets,
                                     latestRow = { home.sidebar.value.row(thread.key) },
                                     onSnooze = { until ->
@@ -663,6 +691,7 @@ internal fun ThreadRowCard(
     onCopyId: () -> Unit,
     onTogglePin: () -> Unit,
     onToggleSettle: () -> Unit,
+    onDismissLine: (InboxLine) -> Unit,
     snoozePresets: StateFlow<Map<String, List<SnoozePresetSetting>>>,
     latestRow: () -> SidebarRow?,
     onSnooze: (until: Long?) -> Unit,
@@ -839,7 +868,11 @@ internal fun ThreadRowCard(
                     },
                 )
             }
-            row.facts.forEach { FactLine(it) }
+            row.facts.forEach { fact ->
+                key(fact) {
+                    FactLine(fact, onDismiss = thread.dismissibleLine(fact)?.let { line -> { onDismissLine(line) } })
+                }
+            }
 
             val opened = thread.sidebar.lastOpenedAt?.takeIf { row.shelf <= Shelf.Working }?.let { openedLabel(it, now) }
             if (opened != null || thread.linkedPrNumber != null || row.children.isNotEmpty()) {
@@ -947,7 +980,7 @@ private fun openedLabel(at: Long, now: Long): String {
 
 /** Wraps in full: a cut-off question says too little to act on. */
 @Composable
-private fun FactLine(fact: ThreadFact) {
+private fun FactLine(fact: ThreadFact, onDismiss: (() -> Unit)?) {
     val (icon, color) = when (fact.kind) {
         ThreadFact.Kind.Ask -> Icons.AutoMirrored.Outlined.HelpOutline to T3Colors.Warning
         ThreadFact.Kind.Waiting -> Icons.Outlined.HourglassEmpty to T3Colors.Muted
@@ -957,7 +990,22 @@ private fun FactLine(fact: ThreadFact) {
     }
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Icon(icon, contentDescription = null, tint = color, modifier = Modifier.padding(top = 1.dp).size(14.dp))
-        Text(fact.text, style = MaterialTheme.typography.bodySmall, color = color)
+        Text(fact.text, style = MaterialTheme.typography.bodySmall, color = color, modifier = Modifier.weight(1f))
+        if (onDismiss != null) {
+            // No taller than its line: a tap just outside a small target still reaches the nearest one.
+            Box(
+                modifier = Modifier.width(36.dp).clip(RoundedCornerShape(6.dp))
+                    .clickable(onClickLabel = stringResource(R.string.thread_line_dismiss), role = Role.Button, onClick = onDismiss),
+                contentAlignment = Alignment.TopEnd,
+            ) {
+                Icon(
+                    Icons.Outlined.Close,
+                    contentDescription = stringResource(R.string.thread_line_dismiss_named, fact.text),
+                    tint = T3Colors.Subtle,
+                    modifier = Modifier.padding(top = 1.dp, end = 2.dp).size(16.dp),
+                )
+            }
+        }
     }
 }
 

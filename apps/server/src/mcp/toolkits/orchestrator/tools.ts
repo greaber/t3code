@@ -176,7 +176,7 @@ const InboxStatusTool = Tool.make("t3_inbox_status", {
   description:
     "Set what this thread's inbox row says. Each call replaces the last, so pass every list in full. All three empty: once your turn ends, the row says all work is done (Ready to settle) until the user writes again.",
   parameters: ThreadInboxStatus.ThreadInboxStatusInput,
-  success: Schema.Struct({}),
+  success: Schema.Struct({ note: Schema.optionalKey(Schema.String) }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies: [...dependencies, SecureRandom.SecureRandom],

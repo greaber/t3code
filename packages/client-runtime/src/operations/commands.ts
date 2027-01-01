@@ -15,6 +15,7 @@ import {
   type NodeId,
   type OrchestrationV2Command,
   type OrchestrationV2CreationSource,
+  type OrchestrationV2InboxLine,
   type PlanId,
   type ProjectId,
   type ProjectIconOverride,
@@ -142,6 +143,10 @@ export interface SnoozeThreadInput extends ThreadCommandInput {
 
 export interface DismissThreadSuggestionInput extends ThreadCommandInput {
   readonly suggestionId: string;
+}
+
+export interface InboxLineInput extends ThreadCommandInput {
+  readonly line: OrchestrationV2InboxLine;
 }
 
 export interface UnsnoozeThreadInput extends ThreadCommandInput {
@@ -733,6 +738,18 @@ export const dismissThreadSuggestion = Effect.fn("EnvironmentCommands.dismissThr
     });
   },
 );
+
+const inboxLineCommand = (type: "thread.inbox-line.dismiss" | "thread.inbox-line.restore") =>
+  Effect.fn(`EnvironmentCommands.${type}`)(function* (input: InboxLineInput) {
+    return yield* dispatch({
+      type,
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      line: input.line,
+    });
+  });
+export const dismissInboxLine = inboxLineCommand("thread.inbox-line.dismiss");
+export const restoreInboxLine = inboxLineCommand("thread.inbox-line.restore");
 
 export const unsnoozeThread = Effect.fn("EnvironmentCommands.unsnoozeThread")(function* (
   input: UnsnoozeThreadInput,

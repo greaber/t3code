@@ -43,8 +43,15 @@ private val SidebarRow.lines: List<String>
             .ifEmpty { listOf("Ready for review") }.plus(waits.map { it.text }).distinct()
     }
 
-/** Changes when the user is asked something or a wait runs out, even in the same words as before. */
-private data class News(val asks: List<String>, val followUps: List<String>, val askedAt: Long?, val overdueAt: Long?)
+private data class News(val asks: List<String>, val followUps: List<String>, val askedAt: Long?, val overdueAt: Long?) {
+    /**
+     * Whether the user was asked something or a wait ran out since [said], even in the same words. A line
+     * that is gone is no news: the user may have taken it off the card.
+     */
+    fun saysMoreThan(said: News?) = said == null || askedAt != null && askedAt != said.askedAt ||
+        overdueAt != null && overdueAt != said.overdueAt ||
+        !said.asks.containsAll(asks) || !said.followUps.containsAll(followUps)
+}
 
 /** A request with an alert of its own, which doesn't say what the thread's agent recorded. */
 private val SidebarRow.hasRequest
@@ -116,7 +123,7 @@ internal class ThreadStops {
             if (deadline <= now) {
                 seen[key] = Seen(end, said = row.news ?: previous.said)
                 // Each subagent that returns ends another run, which repeats the same question.
-                if (!row.background || row.news != previous.said) notify(row)
+                if (!row.background || row.news?.saysMoreThan(previous.said) == true) notify(row)
             } else {
                 seen[key] = Seen(previous.handled, end, deadline, previous.said)
                 next = minOf(next, deadline)

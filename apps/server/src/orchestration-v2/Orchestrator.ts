@@ -192,6 +192,7 @@ import {
   decideGuestShareCommand,
   type GuestShareCommand,
 } from "./GuestShareDecider.ts";
+import { dismissInboxLine, restoreInboxLine, setInboxLines } from "./inboxLines.ts";
 import { inboxStatusWithoutAsks, reopenSettledThread } from "./reopenSettledThread.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import { withCommandMetrics } from "../observability/Metrics.ts";
@@ -729,6 +730,8 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.unsnooze":
     case "thread.suggestion.set":
     case "thread.suggestion.dismiss":
+    case "thread.inbox-line.dismiss":
+    case "thread.inbox-line.restore":
     case "thread.inbox-status.set":
     case "thread.auto-settle.set":
     case "thread.pin":
@@ -4905,6 +4908,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           | "thread.unsnooze"
           | "thread.suggestion.set"
           | "thread.suggestion.dismiss"
+          | "thread.inbox-line.dismiss"
+          | "thread.inbox-line.restore"
           | "thread.inbox-status.set"
           | "thread.auto-settle.set"
           | "thread.pin"
@@ -5573,15 +5578,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return thread.suggestion?.id === command.suggestionId
             ? { ...thread, suggestion: null }
             : thread;
+        case "thread.inbox-line.dismiss":
+          return dismissInboxLine(thread, command.line);
+        case "thread.inbox-line.restore":
+          return restoreInboxLine(thread, command.line);
         // Nor is what the agent records about its thread; the turn it belongs to already is.
-        case "thread.inbox-status.set":
+        case "thread.inbox-status.set": {
+          const { status, dismissedInboxLines } = setInboxLines(thread, command.status);
           return {
             ...thread,
-            inboxStatus: {
-              ...command.status,
-              askedAt: inboxAskedAt(thread, command.status.asks, now),
-            },
+            inboxStatus: status && { ...status, askedAt: inboxAskedAt(thread, status.asks, now) },
+            dismissedInboxLines,
           };
+        }
         case "thread.unsnooze": {
           const alreadyAwake = thread.snoozedUntil == null;
           return {
@@ -6168,6 +6177,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // Older clients cannot decode a new event type, and this one carries the whole thread.
         case "thread.suggestion.set":
         case "thread.suggestion.dismiss":
+        case "thread.inbox-line.dismiss":
+        case "thread.inbox-line.restore":
         case "thread.inbox-status.set":
           return "thread.metadata-updated" as const;
         case "thread.pull-request.link":
@@ -11375,7 +11386,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...rest,
           ...(command.handoff === null ? {} : { handoff: command.handoff }),
           // The thread continues elsewhere, so nothing can be sent from here.
-          ...(next === "departed" ? { suggestion: null, inboxStatus: null } : {}),
+          ...(next === "departed"
+            ? { suggestion: null, inboxStatus: null, dismissedInboxLines: undefined }
+            : {}),
           updatedAt: now,
         },
       });
@@ -17455,6 +17468,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.unsnooze":
       case "thread.suggestion.set":
       case "thread.suggestion.dismiss":
+      case "thread.inbox-line.dismiss":
+      case "thread.inbox-line.restore":
       case "thread.inbox-status.set":
       case "thread.auto-settle.set":
       case "thread.pin":

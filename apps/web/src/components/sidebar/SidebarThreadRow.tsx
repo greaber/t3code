@@ -2,6 +2,7 @@ import { useSharedThreadPullRequestBadge } from "~/state/pullRequests";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { asLaunchingThread } from "@t3tools/client-runtime/state/thread-inbox";
 import {
+  dismissibleLine,
   threadInboxFacts,
   threadLastOpenedAt,
 } from "@t3tools/client-runtime/state/thread-inbox-status";
@@ -40,6 +41,7 @@ import {
   type EnvironmentId,
   type EnvironmentMachineKind,
   type ScopedThreadRef,
+  type OrchestrationV2InboxLine,
 } from "@t3tools/contracts";
 
 import type { TimestampFormat } from "@t3tools/contracts/settings";
@@ -730,6 +732,10 @@ type SidebarThreadRowProps = {
   onSnooze: (threadRef: ScopedThreadRef, preset: Pick<SnoozePreset, "snoozedUntil">) => void;
   onUnsnooze: (threadRef: ScopedThreadRef) => void;
   onUnpin: (threadRef: ScopedThreadRef) => void;
+  /** Absent where the server can't take a line off the card. */
+  onDismissLine?:
+    | ((threadRef: ScopedThreadRef, line: OrchestrationV2InboxLine) => void)
+    | undefined;
   onAcknowledgeWoke: (threadRef: ScopedThreadRef, visitedAt: string) => void;
   onFileDropThreads?: ((threadRef: ScopedThreadRef, files: File[]) => void) | undefined;
   /** A sample row in the layout editor: no live git, pull request or issue lookups, no hover card. */
@@ -1772,7 +1778,18 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       {props.need === undefined ? null : (
         <div className="mt-0.5 h-4 truncate text-sidebar-foreground text-xs">{props.need}</div>
       )}
-      {facts.length === 0 ? null : <SidebarThreadFacts facts={facts} />}
+      {facts.length === 0 ? null : (
+        <SidebarThreadFacts
+          facts={facts}
+          dismissOf={(fact) => {
+            const { onDismissLine } = props;
+            const line = dismissibleLine(thread, fact);
+            return line && onDismissLine && canOperateThread
+              ? () => onDismissLine(threadRef, line)
+              : null;
+          }}
+        />
+      )}
     </>
   );
   // Matches the rendered height so content-visibility reserves the right space before a row paints.

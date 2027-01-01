@@ -95,6 +95,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   questionAttachments: Schema.optionalKey(Schema.Boolean),
   /** `message.dispatch` honors `insteadOfAnswering`; older servers drop it and leave the question open. */
   messageInsteadOfAnswer: Schema.optionalKey(Schema.Boolean),
+  /** `thread.inbox-line.dismiss` and its undo; older servers reject both. */
+  inboxLineDismiss: Schema.optionalKey(Schema.Boolean),
   fileAttachments: Schema.optionalKey(
     Schema.Struct({
       maxUploadBytes: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),

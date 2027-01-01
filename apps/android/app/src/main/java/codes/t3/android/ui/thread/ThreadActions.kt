@@ -13,6 +13,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import codes.t3.android.data.SidebarInfo
+import codes.t3.android.protocol.InboxLine
 import codes.t3.android.protocol.UserQuestion
 import codes.t3.android.protocol.ThreadSuggestion
 import codes.t3.android.sync.CommandQueuedOffline
@@ -28,6 +29,8 @@ internal fun threadActions(): ThreadActions {
 }
 
 internal data class ThreadKey(val environmentId: String, val threadId: String)
+
+internal class DismissedLine(val key: ThreadKey, val line: InboxLine)
 
 internal class SettleUndo(val key: ThreadKey, val pinned: Boolean, before: SidebarInfo, shelf: Shelf?) {
     // An ask or failure can wake a thread without clearing its future snooze timestamp.
@@ -89,6 +92,28 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
     fun isChangingSettlement(key: ThreadKey) = key in changingSettlement
     fun isSettling(key: ThreadKey) = changingSettlement[key] == true
 
+    // Only the last action can be undone, whichever server answers first: one snackbar shows at a time.
+    private var lastUndoable = 0
+
+    /** The line the user last took off a thread's card, while it can be brought back. */
+    var dismissed by mutableStateOf<DismissedLine?>(null)
+        private set
+
+    fun dismissLine(line: DismissedLine, onDismissed: () -> Boolean = { true }, dismiss: suspend () -> Unit) {
+        val action = ++lastUndoable
+        perform("Could not dismiss the line.") {
+            dismiss()
+            if (onDismissed() && action == lastUndoable) {
+                settleUndo = null
+                dismissed = line
+            }
+        }
+    }
+
+    fun forgetDismissed(line: DismissedLine) {
+        if (dismissed === line) dismissed = null
+    }
+
     var settleUndo by mutableStateOf<SettleUndo?>(null)
         private set
 
@@ -105,10 +130,14 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
         if (isChangingSettlement(key)) return
         dismissUndo(key)
         changingSettlement[key] = undo != null
+        val action = if (undo == null) null else ++lastUndoable
         perform("Could not confirm the settled state change.") {
             try {
                 change()
-                if (undo != null && onSettled()) settleUndo = undo
+                if (undo != null && onSettled() && action == lastUndoable) {
+                    dismissed = null
+                    settleUndo = undo
+                }
             } finally {
                 changingSettlement.remove(key)
             }

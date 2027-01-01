@@ -6,6 +6,7 @@ import {
   THREAD_SEARCH_MAX_EXCLUDED_THREADS,
   type EnvironmentId,
   type ScopedProjectRef,
+  type OrchestrationV2InboxLine,
 } from "@t3tools/contracts";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import {
@@ -1003,6 +1004,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     unsettleThread,
     snoozeThread,
     unsnoozeThread,
+    dismissInboxLine,
     pinThread,
     unpinThread,
     confirmAndUnpinThread,
@@ -2419,6 +2421,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     },
   );
 
+  const attemptDismissLine = useStableCallback(
+    async (threadRef: ScopedThreadRef, line: OrchestrationV2InboxLine) => {
+      const result = await dismissInboxLine(threadRef, line);
+      if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: gt("Failed to dismiss the line"),
+          description:
+            thrownErrorMessage(squashAtomCommandFailure(result), m) ?? gt("An error occurred."),
+        }),
+      );
+    },
+  );
+
   const handleMultiSelectContextMenu = useStableCallback(
     async (position: { x: number; y: number }, source: ContextMenuSource) => {
       const api = readLocalApi();
@@ -3754,6 +3771,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           onSnooze={attemptSnooze}
                           onUnsnooze={attemptUnsnooze}
                           onUnpin={attemptUnpin}
+                          onDismissLine={
+                            serverConfigs.get(thread.environmentId)?.environment.capabilities
+                              .inboxLineDismiss
+                              ? attemptDismissLine
+                              : undefined
+                          }
                           onAcknowledgeWoke={acknowledgeWoke}
                           onFileDropThreads={handleThreadFileDrop}
                         />

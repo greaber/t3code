@@ -16,6 +16,7 @@ import {
   type ScopedThreadRef,
   ThreadId,
   sessionGrantsScope,
+  type OrchestrationV2InboxLine,
 } from "@t3tools/contracts";
 import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
@@ -341,6 +342,12 @@ export function useThreadActions() {
     { reportFailure: false },
     threadTriagePermitted,
   );
+  const dismissInboxLineMutation = useOrchestrationCommand(threadEnvironment.dismissInboxLine, {
+    reportFailure: false,
+  });
+  const restoreInboxLineMutation = useOrchestrationCommand(threadEnvironment.restoreInboxLine, {
+    reportFailure: false,
+  });
   const unsnoozeThreadMutation = useOrchestrationCommand(
     threadEnvironment.unsnooze,
     { reportFailure: false },
@@ -960,6 +967,28 @@ export function useThreadActions() {
     });
   };
 
+  const dismissInboxLine = async (target: ScopedThreadRef, line: OrchestrationV2InboxLine) => {
+    const permissionFailure = threadOperationFailure(target);
+    if (permissionFailure) return permissionFailure;
+    const input = {
+      environmentId: target.environmentId,
+      input: { threadId: target.threadId, line },
+    };
+    const action = ThreadUndo.begin(`${line.kind}:${line.text}`, scopedThreadKey(target));
+    const result = await dismissInboxLineMutation(input);
+    if (result._tag !== "Success") {
+      action.finish();
+      return result;
+    }
+    showThreadUndoNotice({
+      action: "Dismissed",
+      claim: action,
+      undo: () => restoreInboxLineMutation(input),
+      failureTitle: m(msg("Failed to bring the line back")),
+    });
+    return result;
+  };
+
   const snoozeThread = async (target: ScopedThreadRef, snoozedUntil: string) => {
     if (!readEnvironmentServerConfigLoaded(target.environmentId)) {
       return AsyncResult.failure(
@@ -1074,6 +1103,7 @@ export function useThreadActions() {
     unsettleThread,
     snoozeThread,
     unsnoozeThread,
+    dismissInboxLine,
     pinThread,
     unpinThread,
     confirmAndUnpinThread,
