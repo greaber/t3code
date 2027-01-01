@@ -1,5 +1,8 @@
 import type { OrchestrationV2InboxStatus } from "@t3tools/contracts";
-import { isPullRequestWatchTask } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  backgroundWorkHoldsCompletion,
+  isPullRequestWatchTask,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 
 import { threadRuntimeIsActive, type EnvironmentThreadShell } from "./models.ts";
 
@@ -24,6 +27,7 @@ type InboxFactsInput = Pick<
   | "inboxStatus"
   | "latestRun"
   | "pendingBackgroundTasks"
+  | "pendingQuestions"
   | "remoteWorking"
   | "runtime"
 >;
@@ -34,11 +38,14 @@ export function threadInboxFacts(
   nowMs: number,
 ): ReadonlyArray<ThreadInboxFact> {
   const status = thread.inboxStatus;
-  const facts: ThreadInboxFact[] = (status?.asks ?? []).map((text) => ({ kind: "ask", text }));
+  const facts: ThreadInboxFact[] = [
+    ...(thread.pendingQuestions ?? []),
+    ...(status?.asks ?? []),
+  ].map((text) => ({ kind: "ask", text }));
   const active = threadRuntimeIsActive(thread.runtime) || thread.remoteWorking === true;
   if (!active) {
-    const held = thread.pendingBackgroundTasks.filter(
-      (task) => task.awaited === true || task.kind === "subagent" || task.kind === "background_task",
+    const held = thread.pendingBackgroundTasks.filter((task) =>
+      backgroundWorkHoldsCompletion([task]),
     );
     const agents = held.filter((task) => task.kind === "subagent").length;
     const pullRequests = held.filter(isPullRequestWatchTask).length;

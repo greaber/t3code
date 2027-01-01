@@ -1398,6 +1398,7 @@ type ShellThreadRow = {
   readonly blocking_run_usage_limit_continuation: number;
   readonly blocking_failure_payload_json: string | null;
   readonly pending_request_payload_json: string | null;
+  readonly pending_question_payload_json: string | null;
   readonly pending_secret_request_payload_json: string | null;
   readonly pending_link_request_payload_json: string | null;
   readonly latest_user_message_at: string | null;
@@ -1941,8 +1942,11 @@ function buildVisibleTurnItems(input: {
   );
 }
 
+const MAX_SHELL_QUESTION_LENGTH = 300;
+
 function pendingRuntimeRequestSummary(
   request: OrchestrationV2ThreadProjection["runtimeRequests"][number] | null,
+  questionItem: OrchestrationV2TurnItem | null,
 ): OrchestrationV2PendingRuntimeRequestSummary | null {
   if (request === null) return null;
   return {
@@ -1950,6 +1954,16 @@ function pendingRuntimeRequestSummary(
     kind: request.kind,
     createdAt: request.createdAt,
     blocking: request.responseCapability.type !== "message",
+    ...(questionItem?.type === "user_input_request" && questionItem.requestId === request.id
+      ? {
+          questions: questionItem.questions.map(({ question }) => {
+            const line = question.replace(/\s+/gu, " ").trim();
+            return line.length > MAX_SHELL_QUESTION_LENGTH
+              ? `${line.slice(0, MAX_SHELL_QUESTION_LENGTH).trimEnd()}…`
+              : line;
+          }),
+        }
+      : {}),
   };
 }
 
@@ -2014,14 +2028,21 @@ export function threadShellFromProjection(
     runs.filter(isActivityRunForShell).toSorted((left, right) => right.ordinal - left.ordinal)[0] ??
     null;
   const liveRunIds = new Set(runs.filter(isActivityRunForShell).map((run) => run.id));
-  let pendingRuntimeRequest = pendingRuntimeRequestSummary(
+  const pendingRequest =
     projection.runtimeRequests
       .filter((request) => request.status === "pending")
       .toSorted(
         (left, right) =>
           Number(left.kind === "user_input") - Number(right.kind === "user_input") ||
           DateTime.toEpochMillis(right.createdAt) - DateTime.toEpochMillis(left.createdAt),
-      )[0] ?? null,
+      )[0] ?? null;
+  let pendingRuntimeRequest = pendingRuntimeRequestSummary(
+    pendingRequest,
+    pendingRequest?.kind === "user_input"
+      ? (projection.turnItems.find(
+          (item) => item.type === "user_input_request" && item.requestId === pendingRequest.id,
+        ) ?? null)
+      : null,
   );
 
   const userMessages = projection.messages
@@ -9412,6 +9433,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 LIMIT 1
               ) AS pending_request_payload_json,
               (
+                SELECT item.payload_json
+                FROM orchestration_v2_projection_runtime_requests request
+                JOIN orchestration_v2_projection_turn_items item
+                  ON item.node_id = request.node_id
+                  AND item.type = 'user_input_request'
+                  AND json_extract(item.payload_json, '$.requestId') = request.runtime_request_id
+                WHERE request.thread_id = t.thread_id
+                  AND request.status = 'pending' AND request.kind = 'user_input'
+                ORDER BY request.created_at DESC, request.runtime_request_id DESC
+                LIMIT 1
+              ) AS pending_question_payload_json,
+              (
                 SELECT secret.payload_json
                 -- Keep runs outermost so completed history is never scanned for a pending secret.
                 FROM orchestration_v2_projection_runs r
@@ -10139,6 +10172,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           row.pending_request_payload_json !== null
             ? pendingRuntimeRequestSummary(
                 yield* decodeRuntimeRequestPayload(row.pending_request_payload_json),
+                row.pending_question_payload_json === null
+                  ? null
+                  : yield* decodeTurnItemPayload(row.pending_question_payload_json),
               )
             : null;
         if (

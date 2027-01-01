@@ -34,6 +34,7 @@ import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { threadShellFromProjection } from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import { type CapturedTurn, makeCapturingCodexAdapter } from "./testkit/CapturingCodexAdapter.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
@@ -630,6 +631,26 @@ it.effect.each([
       yield* drain;
       assert.equal(yield* runsOf(messageId), 1);
       assert.isNull(yield* current);
+    }),
+  ),
+);
+
+it.effect("the thread list carries what a pending question asks", () =>
+  withThread(({ ask }) =>
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      yield* ask("user_input");
+      const shell = yield* threads.getThreadShell(threadId);
+      assert.deepEqual(shell?.pendingRuntimeRequest?.questions, ["Which color?"]);
+      const projection = yield* threads.getThreadProjection(threadId);
+      assert.deepEqual(
+        threadShellFromProjection(projection).pendingRuntimeRequest?.questions,
+        ["Which color?"],
+      );
+      yield* ask("command");
+      const approval = yield* threads.getThreadShell(threadId);
+      assert.equal(approval?.pendingRuntimeRequest?.kind, "command");
+      assert.isUndefined(approval?.pendingRuntimeRequest?.questions);
     }),
   ),
 );

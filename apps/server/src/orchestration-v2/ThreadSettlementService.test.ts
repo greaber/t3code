@@ -195,6 +195,26 @@ describe("isAutoSettlementCandidate", () => {
     );
   });
 
+  it.each([
+    ["an unanswered ask", { asks: ["Which order?"] }, false],
+    ["a wait that isn't over", { waitingFor: [{ what: "a", minutes: 1 }] }, false],
+    ["a wait that ran out", { waitingFor: [{ what: "a", minutes: -1 }] }, true],
+    ["follow-ups only", { followUps: ["Tidy up"] }, true],
+  ] as const)("with %s", (_, lists, settles) => {
+    const inboxStatus = {
+      asks: "asks" in lists ? lists.asks : [],
+      followUps: "followUps" in lists ? lists.followUps : [],
+      waitingFor: ("waitingFor" in lists ? lists.waitingFor : []).map(({ what, minutes }) => ({
+        what,
+        until: new Date(NOW_MS + minutes * 60_000).toISOString(),
+      })),
+      askedAt: null,
+    };
+    expect(ThreadSettlementService.isAutoSettlementCandidate(shell({ inboxStatus }), NOW_MS)).toBe(
+      settles,
+    );
+  });
+
   it("keeps snoozed threads parked until a fresh failure or timer wake", () => {
     const snoozed = shell({
       snoozedUntil: at(60 * 60 * 1_000),

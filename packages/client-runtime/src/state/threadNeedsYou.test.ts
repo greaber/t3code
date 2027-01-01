@@ -50,6 +50,14 @@ it("lists suggestions by order, then waiting threads by how long they have waite
     shell("asked-lately", asking("user_input", HOUR_AGO)),
     shell("second", { ...suggested(2), ...asking("command", DAY_AGO) }),
     shell("asked-long-ago", asking("command", DAY_AGO)),
+    shell("asks-in-reply", {
+      inboxStatus: {
+        asks: ["Which order?"],
+        waitingFor: [],
+        followUps: [],
+        askedAt: "2026-06-20T06:00:00.000Z",
+      },
+    }),
     // Pinned, and later in the list than its order.
     shell("first", { ...suggested(1), pinnedAt: DateTime.makeUnsafe(now) }),
   ];
@@ -57,6 +65,7 @@ it("lists suggestions by order, then waiting threads by how long they have waite
     "first",
     "second",
     "asked-long-ago",
+    "asks-in-reply",
     "asked-lately",
   ]);
 });

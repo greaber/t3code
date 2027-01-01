@@ -227,7 +227,9 @@ export function threadNeedLabel(
   if (need === null) return undefined;
   if (need.kind === "suggestion") return need.suggestion.headline;
   // The card already shows each ask.
-  if (need.kind === "ask") return undefined;
+  if (need.kind === "ask" || (need.kind === "answer" && thread.pendingQuestions?.length)) {
+    return undefined;
+  }
   return need.kind === "approval"
     ? resolve(msg("Waiting for your approval"))
     : resolve(msg("Waiting for your answer"));
