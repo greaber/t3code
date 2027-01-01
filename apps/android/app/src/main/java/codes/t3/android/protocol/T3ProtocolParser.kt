@@ -12,6 +12,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -599,12 +600,14 @@ object T3ProtocolParser {
         val moved = (obj["handoff"] as? JsonObject)?.takeIf { it.string("state") == "departed" }
         val pending = obj["pendingRuntimeRequest"] as? JsonObject
         val tasks = (obj["pendingBackgroundTasks"] as? JsonArray).orEmpty()
-        val background = tasks.any { row ->
-            row is JsonObject && (row["awaited"] == JsonPrimitive(true) ||
-                row.string("kind") in setOf("subagent", "background_task"))
+        val held = tasks.filterIsInstance<JsonObject>().filter { task ->
+            task["awaited"] == JsonPrimitive(true) || task.string("kind") in setOf("subagent", "background_task")
         }
+        fun JsonObject.watchesPullRequest() = string("taskId")?.startsWith("pull-request-watch:") == true
+        val (agents, others) = held.partition { it.string("kind") == "subagent" }
+        val (watches, commands) = others.partition { it.watchesPullRequest() }
         val runtime = when {
-            background && status != "failed" -> "idle"
+            held.isNotEmpty() && status != "failed" -> "idle"
             "status" !in obj -> null
             obj["latestRunId"] == JsonNull || status == "idle" && "latestRunId" !in obj -> "ready"
             else -> status
@@ -619,6 +622,7 @@ object T3ProtocolParser {
             snoozedAt = time("snoozedAt"),
             snoozedUntil = time("snoozedUntil"),
             questionAt = parseIsoToEpochMsOrNull(pending?.string("createdAt")),
+            questions = pending?.lines("questions"),
             parentEnvironmentId = parent?.string("environmentId"),
             parentThreadId = if (child) lineage?.string("parentThreadId") else parent?.string("threadId"),
             continuedEnvironmentId = moved?.string("environmentId"),
@@ -636,10 +640,35 @@ object T3ProtocolParser {
             quietStop = obj["latestRunStopRequested"] == JsonPrimitive(true) ||
                 obj["latestRunUsageLimitContinuation"] == JsonPrimitive(true) && obj.string("lastErrorClass") == "usage_limit" ||
                 obj["latestRunBackgroundWake"] == JsonPrimitive(true) && tasks.any { task ->
-                    task is JsonObject && task.string("kind") == "monitor" &&
-                        task.string("taskId")?.startsWith("pull-request-watch:") != true
+                    task is JsonObject && task.string("kind") == "monitor" && !task.watchesPullRequest()
                 },
             suggestionJson = (obj["suggestion"] as? JsonObject)?.toString(),
+            inboxStatus = (obj["inboxStatus"] as? JsonObject)?.let(::parseInboxStatus),
+            heldWork = if (held.isEmpty()) null else HeldWork(
+                agents.size, watches.size, commands.map { it.string("description").orEmpty().trim() },
+            ),
+            lastOpenedAt = if ("lastVisitedAt" !in obj) null else {
+                // An agent's new thread starts with a visit just before its creation, which nobody made.
+                val visited = time("lastVisitedAt")?.takeIf { it > parseIsoToEpochMs(obj.string("createdAt")) }
+                // Staying on a thread moves only the visit.
+                val opened = (obj["opens"] as? JsonObject)?.get("openedAt") as? JsonPrimitive
+                maxOf(visited ?: 0L, opened?.doubleOrNull?.toLong() ?: 0L)
+            },
+        )
+    }
+
+    private fun text(value: JsonElement?) = (value as? JsonPrimitive)?.contentOrNull
+    private fun JsonObject.lines(key: String) = (get(key) as? JsonArray)?.mapNotNull(::text)
+
+    private fun parseInboxStatus(status: JsonObject): InboxStatus? {
+        return InboxStatus(
+            asks = status.lines("asks") ?: return null,
+            waitingFor = (status["waitingFor"] as? JsonArray ?: return null).mapNotNull { row ->
+                val wait = row as? JsonObject
+                InboxStatus.Wait(text(wait?.get("what")) ?: return@mapNotNull null, parseIsoToEpochMs(text(wait?.get("until"))))
+            },
+            followUps = status.lines("followUps") ?: return null,
+            askedAt = parseIsoToEpochMsOrNull(text(status["askedAt"])),
         )
     }
 

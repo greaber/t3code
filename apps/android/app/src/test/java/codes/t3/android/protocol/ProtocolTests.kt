@@ -1,6 +1,8 @@
 package codes.t3.android.protocol
 
+import codes.t3.android.data.ThreadEntity
 import codes.t3.android.sync.toEntity
+import codes.t3.android.sync.withBadge
 
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -432,6 +434,68 @@ class ProtocolTests {
         assertEquals("overview", history.suggestion.watcherThreadId)
         assertEquals("Stop now", history.suggestion.drafts.single().text)
         assertEquals("message", history.outcome)
+    }
+
+    @Test fun inboxStatusKeepsEachListAndAnUnreadableOneCountsAsNone() {
+        fun parsed(status: String) = T3ProtocolParser.parseThreadShell(
+            json.parseToJsonElement("""{"id":"t","inboxStatus":$status}""").jsonObject,
+        )!!.sidebar.inboxStatus
+        assertEquals(
+            InboxStatus(listOf("Which one?"), listOf(InboxStatus.Wait("a fix", 2_000)), listOf("clearer errors"), 1_000),
+            parsed("""{"asks":["Which one?"],"waitingFor":[{"what":"a fix","until":"1970-01-01T00:00:02.000Z"}],
+                "followUps":["clearer errors"],"askedAt":"1970-01-01T00:00:01.000Z"}"""),
+        )
+        assertEquals(InboxStatus(), parsed("""{"asks":[],"waitingFor":[],"followUps":[],"askedAt":null}"""))
+        for (none in listOf("null", "{}", """"later shape"""", """{"asks":[],"waitingFor":{},"followUps":[]}""")) {
+            assertEquals(none, null, parsed(none))
+        }
+        assertEquals(null, T3ProtocolParser.parseThreadShell(json.parseToJsonElement("""{"id":"t"}""").jsonObject)!!.sidebar.inboxStatus)
+    }
+
+    @Test fun questionLinesFollowTheirRequest() {
+        fun asked(request: String) = T3ProtocolParser.parseThreadShell(
+            json.parseToJsonElement("""{"id":"t","pendingRuntimeRequest":$request}""").jsonObject,
+        )!!
+        val shell = asked("""{"id":"r","kind":"user_input","questions":["Which region?","Keep it?"]}""")
+        assertEquals(listOf("Which region?", "Keep it?"), shell.sidebar.questions)
+        assertEquals("an older server", null, asked("""{"id":"r","kind":"user_input"}""").sidebar.questions)
+        assertEquals(null, asked("null").sidebar.questions)
+        val row = ThreadEntity(
+            "env", "t", "p", "Title", "waiting", null, null, "", "", null, "auto", "default", null, null, null,
+            shell.hasPendingRequest, shell.pendingRequestKind, shell.pendingRequestId, false, null, null, null, null,
+            null, null, null, updatedAt = 1, createdAt = 1, lastVisitedAt = null, sidebar = shell.sidebar,
+        )
+        assertEquals(row, row.withBadge("r", "user_input"))
+        assertEquals("answered on this phone", null, row.withBadge(null, null).sidebar.questions)
+        assertEquals("another request came first", null, row.withBadge("other", "user_input").sidebar.questions)
+    }
+
+    @Test fun heldWorkCountsOnlyWhatTheAgentWaitsFor() {
+        fun held(tasks: String) = T3ProtocolParser.parseThreadShell(
+            json.parseToJsonElement("""{"id":"t","status":"completed","pendingBackgroundTasks":[$tasks]}""").jsonObject,
+        )!!.sidebar.heldWork
+        val watch = """{"taskId":"pull-request-watch:github.com/a/b#1","kind":"monitor","description":"Watching"}"""
+        assertEquals(null, held("""{"taskId":"dev","kind":"command","description":"npm run dev"},$watch"""))
+        assertEquals(
+            HeldWork(agents = 2, pullRequests = 1, tasks = listOf("npm test", "")),
+            held("""{"taskId":"a","kind":"subagent"},{"taskId":"b","kind":"subagent","awaited":true},
+                ${watch.dropLast(1)},"awaited":true},{"taskId":"c","kind":"command","awaited":true,"description":" npm test "},
+                {"taskId":"d","kind":"background_task"}"""),
+        )
+    }
+
+    @Test fun lastOpenedIsTheLaterOfAnOpenAndAVisitSomebodyMade() {
+        fun opened(fields: String) = T3ProtocolParser.parseThreadShell(
+            json.parseToJsonElement("""{"id":"t","createdAt":"1970-01-01T00:00:05.000Z"$fields}""").jsonObject,
+        )!!.sidebar.lastOpenedAt
+        fun visited(second: Int) = ""","lastVisitedAt":"1970-01-01T00:00:0$second.000Z""""
+        assertEquals("the server doesn't record visits", null, opened(""))
+        assertEquals("never", 0L, opened(""","lastVisitedAt":null"""))
+        assertEquals("the visit an agent's new thread starts with", 0L, opened(visited(4)))
+        assertEquals(6_000L, opened(visited(6)))
+        assertEquals(6_000L, opened("""${visited(4)},"opens":{"openedAt":6000,"score":1,"picks":[]}"""))
+        assertEquals(8_000L, opened("""${visited(8)},"opens":{"openedAt":6000,"score":1,"picks":[]}"""))
+        assertEquals(8_000L, opened("""${visited(8)},"opens":null"""))
     }
 
     @Test
