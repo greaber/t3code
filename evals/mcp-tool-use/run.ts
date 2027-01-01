@@ -244,7 +244,7 @@ const McpToolUseExpect = Schema.Struct({
   /** No call may match any entry. */
   callsMustNot: Schema.optional(Schema.Array(McpToolUseCallWithAlternatives)),
   notCalls: Schema.optional(Schema.Array(Schema.String)),
-  /** First calls of these tools happen in this order. */
+  /** First calls of these tools happen in this order. "Bash|Edit" is whichever comes first. */
   order: Schema.optional(Schema.Array(Schema.String)),
   /**
    * One `args`-style value per new top-level thread the agent asks for, by `t3_thread_launch` or a
@@ -2689,7 +2689,9 @@ export const gradeSample = (
   for (const tool of expect.notCalls ?? [])
     add(`notCalls ${tool}`, !attempted.some((call) => call.tool === tool));
   if (expect.order !== undefined) {
-    const firsts = expect.order.map((tool) => calls.findIndex((call) => call.tool === tool));
+    const firsts = expect.order.map((tool) =>
+      calls.findIndex((call) => tool.split("|").includes(call.tool)),
+    );
     const inOrder = firsts.every((at, i) => at > (firsts[i - 1] ?? -1));
     add(`order ${expect.order.join(" > ")}`, inOrder);
   }
