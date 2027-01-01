@@ -66,6 +66,18 @@ class SidebarTest {
         )))
     }
 
+    @Test fun aWakeDuringTheUndoWindowKeepsTheThreadVisible() {
+        val before = SidebarInfo(snoozedAt = 100, snoozedUntil = 2_000)
+        fun restore(latest: ThreadListRow, now: Long = 1_000) =
+            arrange(latest).listed.single().snoozeToRestore(before, now)
+        assertEquals(2_000L, restore(row))
+        assertEquals(null, restore(row, 2_000))
+        val question = row.copy(hasPendingRequest = true, pendingRequestKind = "user_input")
+        assertEquals(2_000L, restore(question.copy(sidebar = SidebarInfo(questionAt = 90))))
+        assertEquals(null, restore(question.copy(sidebar = SidebarInfo(questionAt = 300))))
+        assertEquals(null, restore(row.copy(status = "failed", sidebar = SidebarInfo(completedAt = 300))))
+    }
+
     @Test fun aFailureThatWokeTheThreadEarlyKeepsItsBadgeAfterTheScheduledWake() {
         val failed = row.copy(status = "failed", sidebar = SidebarInfo(snoozedAt = 100, snoozedUntil = 500, completedAt = 300))
         assertEquals(false, failed.hasUnseenScheduledWake(600))

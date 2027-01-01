@@ -346,7 +346,7 @@ fun NewThreadSheet(
                 }
             }
 
-            if (envProjects.isEmpty()) {
+            if (activity != null && envProjects.isEmpty()) {
                 Text(
                     text = "No projects on ${selectedEnv?.label ?: "this server"} yet. Tap Add project to browse folders.",
                     style = MaterialTheme.typography.bodySmall,

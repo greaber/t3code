@@ -681,16 +681,21 @@ class T3SyncManager(private val appContext: Context) {
         dispatchCommand(envId, T3Commands.settleThread(threadId, settle))
     }
 
-    internal suspend fun undoSettle(envId: String, threadId: String, pinned: Boolean, before: SidebarInfo) {
+    internal suspend fun undoSettle(
+        envId: String,
+        threadId: String,
+        pinned: Boolean,
+        before: SidebarInfo,
+        snoozeToRestore: () -> Long?,
+    ) {
         dispatchCommand(envId, T3Commands.undoSettleThread(threadId, before.unsettledAt))
         if (pinned) {
             dispatchCommand(envId, T3Commands.pinThread(threadId, true, before.pinOrderKey))
         } else if (before.activeOrderKey != null) {
             dispatchCommand(envId, T3Commands.reorderActiveThread(threadId, before.activeOrderKey))
         }
-        // Pinning clears the snooze, so restore it last and only if it hasn't expired.
-        val until = before.snoozedUntil
-        if (until != null && until > System.currentTimeMillis()) setSnooze(envId, threadId, until)
+        // Pinning clears the snooze, so check for a wake and restore it last.
+        if (before.snoozedUntil != null) snoozeToRestore()?.let { setSnooze(envId, threadId, it) }
     }
 
     /** Wakes the thread when [until] is null. */

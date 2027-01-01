@@ -169,7 +169,9 @@ internal fun HomeScreen(
             )
             if (result == SnackbarResult.ActionPerformed && actions.settleUndo === undo) {
                 actions.changeSettlement(undo.key) {
-                    syncManager.undoSettle(undo.key.environmentId, undo.key.threadId, undo.pinned, undo.sidebar)
+                    syncManager.undoSettle(undo.key.environmentId, undo.key.threadId, undo.pinned, undo.sidebar) {
+                        home.sidebar.value.row(undo.key)?.snoozeToRestore(undo.sidebar, System.currentTimeMillis())
+                    }
                 }
             }
         } finally {
