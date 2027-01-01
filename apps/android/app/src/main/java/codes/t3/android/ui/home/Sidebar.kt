@@ -22,13 +22,19 @@ internal enum class Shelf { NeedsYou, Pinned, Active, Working, Snoozed, Settled,
 
 internal val ThreadListRow.key get() = ThreadKey(environmentId, threadId)
 internal val ThreadListRow.runtime get() = sidebar.sidebarStatus ?: if (status == "idle") "ready" else status
-private val ThreadListRow.running get() = runtime in ThreadRuntime.activeStatuses || runtime == "queued"
+internal val ThreadListRow.running get() = runtime in ThreadRuntime.activeStatuses || runtime == "queued"
+
+internal val ThreadListRow.hasOpenRequest get() = hasPendingRequest && pendingRequestKind != "auth_refresh"
+internal val ThreadListRow.asks get() = !sidebar.inboxStatus?.asks.isNullOrEmpty()
+
+/** Whether the latest run answers the user, rather than a wake or another agent's message. */
+private val ThreadListRow.runAnswersUser get() = sidebar.sentAt != null && sidebar.sentAt >= (sidebar.requestedAt ?: 0L)
 
 internal val ThreadListRow.planReady get() = interactionMode == "plan" && hasActionablePlan && !running
 
 internal fun ThreadListRow.needsAttention(underParent: Boolean = true): Boolean {
     if (archivedAt != null || sidebar.finishedDelegateCard(pendingRequestKind)) return false
-    val hasRequest = hasPendingRequest && pendingRequestKind != "auth_refresh"
+    val hasRequest = hasOpenRequest
     if (sidebar.sideChat == true) return hasRequest
     if (!isSubagent && (sidebar.parentEnvironmentId == null || !underParent)) {
         return hasRequest || planReady || sidebar.hasGuestRequest == true
@@ -69,8 +75,15 @@ internal data class SidebarRow(
     val childRequest: Boolean,
     val moved: Boolean = false,
     val suggestion: ThreadSuggestion? = null,
+    val facts: List<ThreadFact> = emptyList(),
 ) {
     val needsAttention get() = thread.needsAttention(nested)
+    val asks get() = shelf == Shelf.NeedsYou && thread.asks
+
+    /** A run ended since the user last opened the thread. Mirrors the web's hasUnseenCompletion. */
+    val unread get() = !remoteWorking && thread.runtime in setOf("completed", "idle") &&
+        thread.status !in setOf("interrupted", "cancelled") &&
+        thread.lastVisitedAt != null && (thread.sidebar.completedAt ?: 0L) > thread.lastVisitedAt
 
     /** Mirrors client-runtime's canSnooze: nothing here may be waiting to wake the thread at once. */
     fun canSnooze(now: Long): Boolean {
@@ -94,7 +107,7 @@ internal data class Sidebar(
 ) {
     val listed = rows.filter { !it.nested && it.shelf != Shelf.Archived }
     val searchable = rows.filter { !it.moved }
-    val attention = searchable.filter { it.needsAttention }
+    val attention = searchable.filter { it.needsAttention || it.asks }
 
     fun row(key: ThreadKey) = rows.find { it.thread.key == key }
 
@@ -184,14 +197,22 @@ internal class SidebarOrder {
             }
             if (placement == Shelf.Snoozed) wake = minOf(wake, requireNotNull(info.snoozedUntil))
             val remoteWorking = key in remote && !t.running && t.runtime !in setOf("idle", "failed")
-            val waitingForInput = childRequest || t.hasPendingRequest && t.pendingRequestKind != "auth_refresh" &&
-                !info.finishedDelegateCard(t.pendingRequestKind)
+            val waitingForInput = childRequest || t.hasOpenRequest && !info.finishedDelegateCard(t.pendingRequestKind)
             val plan = t.planReady
-            val working = !waitingForInput && (remoteWorking || t.running || t.runtime == "idle" && !plan)
+            val status = info.inboxStatus
+            val waits = status?.waitingFor.orEmpty().filter { it.until > now }
+            val active = remoteWorking || t.running
+            // Background wakes must not move a thread with follow-ups in and out of the inbox.
+            val offers = !status?.followUps.isNullOrEmpty() && !(active && t.runAnswersUser)
+            val working = !waitingForInput && !t.asks && !offers && when {
+                active -> true
+                t.runtime == "idle" -> !plan
+                else -> t.runtime == "completed" && waits.isNotEmpty()
+            }
             val prev = states[key]
             // Don't bounce into Active between a run and its immediate continuation.
             val stale = info.completedAt != null && info.completedAt <= now - 60_000 && info.completedAt != prev?.endedAt
-            val deadline = if (!working && prev?.working == true && !waitingForInput && !stale &&
+            val deadline = if (!working && prev?.working == true && !waitingForInput && !t.asks && !stale &&
                 info.hasGuestRequest != true && !plan && info.hasError != true && t.runtime != "failed" &&
                 placement == Shelf.Active && prev.placement == placement
             ) prev.deadline ?: (now + 2_000) else null
@@ -202,12 +223,16 @@ internal class SidebarOrder {
             val suggestion = ThreadSuggestion.parse(info.suggestionJson)
             val shelf = when {
                 (placement == Shelf.Active || placement == Shelf.Pinned) && !moved && key !in nested &&
-                    (suggestion != null || waitingForInput) -> Shelf.NeedsYou
+                    (suggestion != null || waitingForInput || status?.askedAt != null) -> Shelf.NeedsYou
                 placement == Shelf.Active && (working || held) -> Shelf.Working
                 else -> placement
             }
             val time = when (shelf) {
-                Shelf.NeedsYou -> if (suggestion != null) 0L else info.questionAt ?: t.updatedAt
+                Shelf.NeedsYou -> when {
+                    suggestion != null -> 0L
+                    waitingForInput -> info.questionAt ?: t.updatedAt
+                    else -> requireNotNull(status?.askedAt)
+                }
                 Shelf.Pinned -> t.createdAt
                 Shelf.Active -> maxOf(t.createdAt, info.unsettledAt ?: 0L, info.requestedAt ?: 0L,
                     info.completedAt ?: 0L, returnedAt ?: 0L)
@@ -216,14 +241,17 @@ internal class SidebarOrder {
                 Shelf.Settled -> t.settledAt ?: info.activityAt ?: t.updatedAt
                 Shelf.Offline, Shelf.Archived -> t.archivedAt ?: t.updatedAt
             }
+            val listed = shelf <= Shelf.Working
+            if (listed) waits.forEach { wake = minOf(wake, it.until) }
+            val facts = if (listed) t.facts(now, remoteWorking) else emptyList()
             val related = children[key].orEmpty().sortedWith(
                 compareByDescending<ThreadListRow> { it.needsAttention() }.thenByDescending { it.createdAt },
             )
-            SidebarRow(t, shelf, time, related, remoteWorking, moved || key in nested, childRequest, moved, suggestion)
+            SidebarRow(t, shelf, time, related, remoteWorking, moved || key in nested, childRequest, moved, suggestion, facts)
         }
         val ordered = rows.sortedWith(compareBy<SidebarRow> { it.shelf }
             .thenBy(nullsLast()) { if (it.shelf == Shelf.Pinned) it.thread.sidebar.pinOrderKey else null }
-            // Suggestions by their order, then the threads that only wait for an answer.
+            // Suggestions by their order, then the threads that want something else.
             .thenBy { if (it.shelf == Shelf.NeedsYou) it.suggestion?.order ?: Long.MAX_VALUE else 0L }
             .thenByDescending {
                 when {

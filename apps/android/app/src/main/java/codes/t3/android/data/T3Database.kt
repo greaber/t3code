@@ -42,13 +42,14 @@ class RefreshRecordingThreads : AutoMigrationSpec {
         PendingRequestEntity::class,
         OutboxEntity::class,
     ],
-    version = 14,
+    version = 15,
     autoMigrations = [
         AutoMigration(from = 9, to = 10, spec = RefreshSidebar::class),
         AutoMigration(from = 10, to = 11, spec = RefreshSidebar::class),
         AutoMigration(from = 11, to = 12),
         AutoMigration(from = 12, to = 13, spec = RefreshRecordingThreads::class),
         AutoMigration(from = 13, to = 14),
+        AutoMigration(from = 14, to = 15, spec = RefreshSidebar::class),
     ],
     exportSchema = true,
 )

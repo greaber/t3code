@@ -434,6 +434,50 @@ class ProtocolTests {
         assertEquals("message", history.outcome)
     }
 
+    @Test fun inboxStatusKeepsEachListAndAnUnreadableOneCountsAsNone() {
+        fun parsed(status: String) = T3ProtocolParser.parseThreadShell(
+            json.parseToJsonElement("""{"id":"t","inboxStatus":$status}""").jsonObject,
+        )!!.sidebar.inboxStatus
+        assertEquals(
+            InboxStatus(listOf("Which one?"), listOf(InboxStatus.Wait("a fix", 2_000)), listOf("clearer errors"), 1_000),
+            parsed("""{"asks":["Which one?"],"waitingFor":[{"what":"a fix","until":"1970-01-01T00:00:02.000Z"}],
+                "followUps":["clearer errors"],"askedAt":"1970-01-01T00:00:01.000Z"}"""),
+        )
+        assertEquals(InboxStatus(), parsed("""{"asks":[],"waitingFor":[],"followUps":[],"askedAt":null}"""))
+        for (none in listOf("null", "{}", """"later shape"""", """{"asks":[],"waitingFor":{},"followUps":[]}""")) {
+            assertEquals(none, null, parsed(none))
+        }
+        assertEquals(null, T3ProtocolParser.parseThreadShell(json.parseToJsonElement("""{"id":"t"}""").jsonObject)!!.sidebar.inboxStatus)
+    }
+
+    @Test fun heldWorkCountsOnlyWhatTheAgentWaitsFor() {
+        fun held(tasks: String) = T3ProtocolParser.parseThreadShell(
+            json.parseToJsonElement("""{"id":"t","status":"completed","pendingBackgroundTasks":[$tasks]}""").jsonObject,
+        )!!.sidebar.heldWork
+        val watch = """{"taskId":"pull-request-watch:github.com/a/b#1","kind":"monitor","description":"Watching"}"""
+        assertEquals(null, held("""{"taskId":"dev","kind":"command","description":"npm run dev"},$watch"""))
+        assertEquals(
+            HeldWork(agents = 2, pullRequests = 1, tasks = listOf("npm test", "")),
+            held("""{"taskId":"a","kind":"subagent"},{"taskId":"b","kind":"subagent","awaited":true},
+                ${watch.dropLast(1)},"awaited":true},{"taskId":"c","kind":"command","awaited":true,"description":" npm test "},
+                {"taskId":"d","kind":"background_task"}"""),
+        )
+    }
+
+    @Test fun lastOpenedIsTheLaterOfAnOpenAndAVisitSomebodyMade() {
+        fun opened(fields: String) = T3ProtocolParser.parseThreadShell(
+            json.parseToJsonElement("""{"id":"t","createdAt":"1970-01-01T00:00:05.000Z"$fields}""").jsonObject,
+        )!!.sidebar.lastOpenedAt
+        fun visited(second: Int) = ""","lastVisitedAt":"1970-01-01T00:00:0$second.000Z""""
+        assertEquals("the server doesn't record visits", null, opened(""))
+        assertEquals("never", 0L, opened(""","lastVisitedAt":null"""))
+        assertEquals("the visit an agent's new thread starts with", 0L, opened(visited(4)))
+        assertEquals(6_000L, opened(visited(6)))
+        assertEquals(6_000L, opened("""${visited(4)},"opens":{"openedAt":6000,"score":1,"picks":[]}"""))
+        assertEquals(8_000L, opened("""${visited(8)},"opens":{"openedAt":6000,"score":1,"picks":[]}"""))
+        assertEquals(8_000L, opened("""${visited(8)},"opens":null"""))
+    }
+
     @Test
     fun historyPreservesOpaqueCursorsAndResolvesTheServerRoute() = runBlocking {
         MockWebServer().use { server ->

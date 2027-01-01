@@ -252,9 +252,9 @@ fun copyToClipboard(context: Context, label: String, text: String) {
     Toast.makeText(context, "Copied $label", Toast.LENGTH_SHORT).show()
 }
 
-fun formatRelativeTime(epochMs: Long): String {
+fun formatRelativeTime(epochMs: Long, now: Long = System.currentTimeMillis()): String {
     if (epochMs <= 0L) return ""
-    val diffSec = ((System.currentTimeMillis() - epochMs) / 1000L).coerceAtLeast(0L)
+    val diffSec = ((now - epochMs) / 1000L).coerceAtLeast(0L)
     return when {
         diffSec < 60 -> "now"
         diffSec < 3600 -> "${diffSec / 60}m"
