@@ -16,7 +16,7 @@ internal fun ThreadListRow.facts(now: Long, remoteWorking: Boolean, wantsUser: B
     val status = sidebar.inboxStatus
     val active = running || remoteWorking
     val facts = buildList {
-        (sidebar.questions.orEmpty() + status?.asks.orEmpty()).forEach { add(ThreadFact(ThreadFact.Kind.Ask, it)) }
+        (sidebar.questions.orEmpty() + status?.asks.orEmpty()).forEach { add(ThreadFact(ThreadFact.Kind.Ask, "For you: $it")) }
         if (!active) {
             fun waiting(what: String) = add(ThreadFact(ThreadFact.Kind.Waiting, what))
             sidebar.heldWork?.let { held ->

@@ -56,11 +56,11 @@ class ThreadRowCardTest {
         shows("Needs input")
         val asked = question.copy(sidebar = news.sidebar.copy(questions = listOf("Which region?")))
         compose.runOnIdle { thread = asked }
-        shows("Which region?")
+        shows("For you: Which region?")
         hides("Needs input")
         // A snoozed card has no lines, so it keeps the label.
         compose.runOnIdle { thread = asked.copy(sidebar = asked.sidebar.copy(questionAt = 1, snoozedAt = 2, snoozedUntil = now * 2)) }
         shows("Needs input")
-        hides("Which region?")
+        hides("For you: Which region?")
     }
 }

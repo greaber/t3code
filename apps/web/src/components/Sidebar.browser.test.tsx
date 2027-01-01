@@ -615,7 +615,7 @@ describe("sidebar inbox status", () => {
     const order = [...screen.container.querySelectorAll<HTMLElement>("[data-thread-item]")];
     expect(order.map((item) => item.dataset.threadItem?.slice(-1))).toEqual(["0", "1", "3", "2"]);
 
-    for (const text of [ask, `Follow-up: ${followUp}`]) {
+    for (const text of [`For you: ${ask}`, `Follow-up: ${followUp}`]) {
       const line = screen.getByText(text, { exact: true }).element();
       // Wrapped onto more lines, not cut off or covered by the next card.
       expect(line.getBoundingClientRect().height).toBeGreaterThan(20);

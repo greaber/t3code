@@ -202,9 +202,9 @@ export function startThreadNotifications(
     const asking = requester
       ? registry.get(environmentThreadShells.threadShellAtom(target))
       : thread;
-    const lines =
-      news?.facts.map((fact) => inboxFactText(fact, m)) ??
-      (status === "input" ? (asking?.pendingQuestions ?? []) : []);
+    const questions = status === "input" ? (asking?.pendingQuestions ?? []) : [];
+    const facts = news?.facts ?? questions.map((text) => ({ kind: "ask" as const, text }));
+    const lines = facts.map((fact) => inboxFactText(fact, m));
     if (hasNotificationSound(mode)) {
       void playNotificationSound(needsUser ? "input" : "completion", () =>
         hasNotificationSound(getClientSettings().notificationMode),
