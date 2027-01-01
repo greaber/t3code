@@ -20,13 +20,16 @@ private val SidebarRow.stoppedAt get() = maxOf(thread.sidebar.completedAt ?: 0L,
 
 private val SidebarRow.overdueIsNews get() = (overdueAt ?: 0L) > (thread.sidebar.completedAt ?: 0L)
 
+/** The status can arrive before the rest of the thread's row, so it alone doesn't tell that the run has ended. */
+private val SidebarRow.runCompleted get() = thread.status == "completed" && thread.sidebar.completedAt != null
+
 private val SidebarRow.background get() = remoteWorking || waiting || thread.runtime == "idle"
 
 /** Work goes on, and nothing needs the user before it ends. A question or an overdue wait does. */
 private val SidebarRow.held: Boolean
     get() {
         // Background work can also read as idle while a run goes on.
-        val needsUser = thread.status == "completed" && (asks || overdueAt != null)
+        val needsUser = runCompleted && (asks || overdueAt != null)
         return thread.sidebar.quietStop == true && !overdueIsNews || background && !needsUser ||
             thread.runtime !in setOf("completed", "failed", "idle")
     }
@@ -41,8 +44,21 @@ private val SidebarRow.lines: List<String>
     }
 
 /** Changes when the user is asked something or a wait runs out, even in the same words as before. */
-private val SidebarRow.news
-    get() = Triple(facts.filter { it.kind != ThreadFact.Kind.Waiting }, thread.sidebar.inboxStatus?.askedAt, overdueAt)
+private data class News(val asks: List<String>, val followUps: List<String>, val askedAt: Long?, val overdueAt: Long?)
+
+/** A request with an alert of its own, which doesn't say what the thread's agent recorded. */
+private val SidebarRow.hasRequest
+    get() = thread.hasPendingRequest && thread.pendingRequestKind != "auth_refresh" ||
+        childRequest || thread.sidebar.hasGuestRequest == true
+
+/**
+ * From what the agent recorded, because a snoozed card has no lines. Null while the user can't know it from
+ * an alert yet: until the run has ended, and while a request comes first.
+ */
+private val SidebarRow.news: News?
+    get() = thread.sidebar.inboxStatus
+        .takeIf { runCompleted && !hasRequest }
+        ?.let { News(it.asks, it.followUps, it.askedAt, overdueAt) }
 
 private fun SidebarRow.stopSilenced(end: Long): Boolean {
     val info = thread.sidebar
@@ -53,9 +69,7 @@ private fun SidebarRow.stopSilenced(end: Long): Boolean {
     // A new ask ends the snooze, so its run is news.
     val snoozed = shelf == Shelf.Snoozed || info.snoozedUntil != null &&
         end < info.snoozedUntil && end >= snoozedAt && (info.inboxStatus?.askedAt ?: 0L) <= snoozedAt
-    return nested || shelf == Shelf.Archived || acknowledged || snoozed ||
-        thread.hasPendingRequest && thread.pendingRequestKind != "auth_refresh" ||
-        childRequest || info.hasGuestRequest == true
+    return nested || shelf == Shelf.Archived || acknowledged || snoozed || hasRequest
 }
 
 /** Says what the thread's card says, one line each. Android shows only the first until the user expands it. */
@@ -69,7 +83,7 @@ internal fun SidebarRow.stopReason(): String = when {
 
 internal class ThreadStops {
     private data class Seen(
-        val handled: Long, val pending: Long? = null, val deadline: Long? = null, val said: Triple<List<ThreadFact>, Long?, Long?>? = null,
+        val handled: Long, val pending: Long? = null, val deadline: Long? = null, val said: News? = null,
     )
     private val seen = mutableMapOf<ThreadKey, Seen>()
 
@@ -86,19 +100,21 @@ internal class ThreadStops {
             // A cached shell is a baseline for replay. Only a current list may start the timer.
             // Old databases and projection-only rows have no shell metadata to compare.
             if (t.environmentId !in sidebar.connected || info.sidebarStatus == null) {
-                if (previous == null && info.sidebarStatus != null) seen[key] = Seen(end)
+                if (previous == null && info.sidebarStatus != null) seen[key] = Seen(end, said = row.news)
                 if (previous?.deadline != null) seen[key] = previous.copy(deadline = null)
                 continue
             }
             val silent = row.stopSilenced(end)
             if (previous == null || silent || end <= previous.handled || row.held) {
                 val handled = previous?.handled ?: 0L
-                seen[key] = Seen(if (previous == null || silent) maxOf(handled, end) else handled, said = previous?.said)
+                // What the user saw or set aside counts as said, so a later run that ends with it has nothing new.
+                seen[key] = if (previous == null || silent) Seen(maxOf(handled, end), said = row.news ?: previous?.said)
+                    else Seen(handled, said = previous.said)
                 continue
             }
             val deadline = previous.deadline?.takeIf { previous.pending == end } ?: (now + STOP_GRACE_MS)
             if (deadline <= now) {
-                seen[key] = Seen(end, said = row.news)
+                seen[key] = Seen(end, said = row.news ?: previous.said)
                 // Each subagent that returns ends another run, which repeats the same question.
                 if (!row.background || row.news != previous.said) notify(row)
             } else {

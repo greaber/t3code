@@ -188,6 +188,117 @@ class ThreadStopsTest {
         assertEquals("all work is done", 4, delivered.size)
     }
 
+    @Test fun aQuestionTheUserKnowsIsNotRepeatedWhileBackgroundWorkGoesOn() {
+        fun woken(id: String, at: Long, visited: Long? = null) = done(at).says(InboxStatus(asks = listOf("Which order?"), askedAt = 900))
+            .let { it.copy(threadId = id, lastVisitedAt = visited, sidebar = it.sidebar.copy(sidebarStatus = "idle")) }
+        see(0, running.copy(threadId = "read"), running.copy(threadId = "unread"))
+        // The first was read on another device within the grace period, and the app first saw the last one with its question open.
+        see(1_000, woken("read", 1_000), woken("unread", 1_000), woken("known", 1_000))
+        see(9_000, woken("read", 1_000, visited = 2_000), woken("unread", 1_000), woken("known", 1_000))
+        assertEquals(listOf("unread"), delivered)
+        for (now in listOf(10_000L, 19_000L)) {
+            see(now, woken("read", 10_000, visited = 2_000), woken("unread", 10_000), woken("known", 10_000))
+        }
+        assertEquals("a subagent returned", listOf("unread"), delivered)
+    }
+
+    private fun asking(at: Long, edit: SidebarInfo.() -> SidebarInfo = { this }) =
+        done(at).says(InboxStatus(asks = listOf("Which order?"), askedAt = 900))
+            .let { it.copy(sidebar = it.sidebar.copy(sidebarStatus = "idle").edit()) }
+
+    @Test fun aQuestionRecordedBeforeItsRunEndsStillAlerts() {
+        val asks = asking(1_000).sidebar.inboxStatus
+        see(0, running)
+        see(900, running.copy(sidebar = running.sidebar.copy(inboxStatus = asks)))
+        // Background work makes a running thread read as idle.
+        see(950, running.copy(sidebar = SidebarInfo(sidebarStatus = "idle", inboxStatus = asks)))
+        for (now in listOf(1_000L, 9_000L)) see(now, asking(1_000))
+        assertEquals(listOf("root"), delivered)
+    }
+
+    @Test fun aQuestionStillAlertsIfTheStatusArrivesBeforeTheRestOfTheRow() {
+        see(0, running)
+        see(900, asking(1_000) { copy(completedAt = null) })
+        for (now in listOf(1_000L, 9_000L)) see(now, asking(1_000))
+        assertEquals(listOf("root"), delivered)
+    }
+
+    @Test fun anOverdueWaitAlertsOnceIfTheStatusArrivesBeforeTheRestOfTheRow() {
+        fun late(end: Long?) = done(1).says(wait).let { it.copy(sidebar = it.sidebar.copy(sidebarStatus = "idle", completedAt = end)) }
+        for (end in listOf(49_000L, 59_500L)) {
+            delivered.clear()
+            val stops = ThreadStops()
+            fun at(now: Long, row: ThreadListRow) =
+                stops.observe(order.arrange(listOf(row), routes, routes.activeIds, now), now) { delivered.add(it.thread.threadId) }
+            at(0, running)
+            for (now in listOf(50_000L, 53_000L, 59_000L)) at(now, late(null))
+            for (now in listOf(60_000L, 66_000L, 75_000L)) at(now, late(end))
+            assertEquals("the run ended at $end", listOf("root"), delivered)
+        }
+    }
+
+    @Test fun aFailureDoesNotRepeatTheQuestionAfterwards() {
+        see(0, running)
+        for (now in listOf(1_000L, 9_000L)) see(now, asking(1_000))
+        val failed = asking(10_000) { copy(sidebarStatus = "failed") }.copy(status = "failed")
+        for (now in listOf(10_000L, 19_000L)) see(now, failed)
+        assertEquals("the question, then the failure", 2, delivered.size)
+        for (now in listOf(20_000L, 29_000L)) see(now, asking(20_000))
+        assertEquals("another subagent returned", 2, delivered.size)
+    }
+
+    @Test fun aQuestionBehindAnotherRequestStillAlertsOnceThatIsGone() {
+        val guest = asking(1_000) { copy(hasGuestRequest = true) }.copy(threadId = "guest")
+        val approval = asking(1_000).copy(threadId = "approval", hasPendingRequest = true, pendingRequestKind = "command_approval")
+        val parent = asking(1_000).copy(threadId = "parent")
+        val child = running.copy(threadId = "child", isSubagent = true, hasPendingRequest = true, pendingRequestKind = "command_approval",
+            sidebar = SidebarInfo(parentThreadId = "parent", sidebarStatus = "running", childRunLive = true))
+        see(0, *listOf("guest", "approval", "parent").map { running.copy(threadId = it) }.toTypedArray())
+        for (now in listOf(1_000L, 9_000L)) see(now, guest, approval, parent, child)
+        assertTrue(delivered.isEmpty())
+        for (now in listOf(10_000L, 19_000L)) {
+            see(now, *listOf("guest", "approval", "parent").map { asking(10_000).copy(threadId = it) }.toTypedArray())
+        }
+        assertEquals(setOf("guest", "approval", "parent"), delivered.toSet())
+        assertEquals(3, delivered.size)
+    }
+
+    @Test fun aQuestionInTheCachedListIsNotRepeatedAfterAStart() {
+        see(0, asking(1_000), connected = emptySet())
+        for (now in listOf(2_000L, 9_000L)) see(now, asking(1_000))
+        for (now in listOf(10_000L, 19_000L)) see(now, asking(10_000))
+        assertTrue(delivered.isEmpty())
+    }
+
+    @Test fun anAnnouncedQuestionIsNotRepeatedAfterItWasSetAside() {
+        val aside = listOf<Pair<String, ThreadListRow.() -> ThreadListRow>>(
+            "snoozed" to { copy(sidebar = sidebar.copy(snoozedAt = 10_000, snoozedUntil = 20_000)) },
+            "settled" to { copy(settledOverride = "settled", settledAt = 10_000) },
+            "archived" to { copy(archivedAt = 10_000) },
+        )
+        fun each(now: Long, row: (ThreadListRow.() -> ThreadListRow) -> ThreadListRow) =
+            see(now, *aside.map { (id, edit) -> row(edit).copy(threadId = id) }.toTypedArray())
+        each(0) { running }
+        for (now in listOf(1_000L, 9_000L)) each(now) { asking(1_000) }
+        assertEquals(aside.map { it.first }.toSet(), delivered.toSet())
+        assertEquals(3, delivered.size)
+        each(15_000) { it(asking(1_000)) }
+        for (now in listOf(30_000L, 39_000L)) each(now) { asking(30_000) }
+        assertEquals("a subagent returned after the user brought it back", 3, delivered.size)
+        // Asked again in the same words while the next run goes on.
+        each(40_000) { running.copy(sidebar = running.sidebar.copy(inboxStatus = asking(1).sidebar.inboxStatus?.copy(askedAt = 39_900))) }
+        for (now in listOf(50_000L, 59_000L)) each(now) { asking(50_000) { copy(inboxStatus = inboxStatus?.copy(askedAt = 39_900)) } }
+        assertEquals("asked again", 6, delivered.size)
+    }
+
+    @Test fun aSnoozedQuestionIsNotRepeatedAfterTheSnoozeEnds() {
+        fun snoozed(at: Long) = asking(at) { copy(snoozedAt = 2_000, snoozedUntil = 20_000) }
+        see(0, running)
+        for (now in listOf(3_000L, 15_000L)) see(now, snoozed(1_000))
+        for (now in listOf(30_000L, 39_000L)) see(now, snoozed(30_000))
+        assertTrue(delivered.isEmpty())
+    }
+
     @Test fun onlyANewAskAlertsDuringASnooze() {
         fun asked(at: Long) = done(1_000).let {
             it.copy(sidebar = it.sidebar.copy(snoozedAt = 500, snoozedUntil = 90_000,
