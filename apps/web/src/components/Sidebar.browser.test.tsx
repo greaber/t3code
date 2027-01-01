@@ -930,6 +930,22 @@ describe("sidebar thread card layout", () => {
   // Heights per thread state, in the order above, including the li's py-0.5.
   it.each([
     { name: "default", layout: {}, heights: [82, 82, 82, 82, 82] },
+    {
+      name: "Needs you keeps the environment under the title",
+      layout: {},
+      waiting: true,
+      heights: [100, 82, 82, 82, 82],
+    },
+    {
+      name: "Needs you keeps the environment above a bottom title",
+      layout: {
+        top: ["projectIcon", "projectName", "spacer", "time"],
+        middle: ["environment", "spacer", "agents"],
+        bottom: ["title"],
+      },
+      waiting: true,
+      heights: [104, 86, 86, 86, 86],
+    },
     // Heights are measured back at the 16px default, so the card must scale with its contents.
     {
       name: "default, 20px interface font",
@@ -1170,6 +1186,7 @@ describe("sidebar thread card layout", () => {
       makeThreadFixture({
         environmentId: state === "long" ? longProject.environmentId : environmentId,
         id: ThreadId.make(`thread-${state}`),
+        hasPendingApprovals: state === "plain" && "waiting" in row,
         projectId: state === "long" ? longProject.id : shortProject.id,
         title:
           state === "long"

@@ -538,12 +538,14 @@ export function sidebarCardHeightRem(input: {
   bottomFolds: boolean;
   titleLine: Exclude<SidebarRowLine, "hidden">;
   reservesWrappedTitle: boolean;
+  hasNeed?: boolean;
 }): number {
   return (
     (16 +
       20 +
       (input.middleFolds ? 0 : 24) +
       (input.bottomFolds ? 0 : input.titleLine === "bottom" ? 22 : 18) +
+      (input.hasNeed ? 18 : 0) +
       (input.reservesWrappedTitle ? 20 : 0)) /
     16
   );
@@ -660,7 +662,7 @@ type SidebarThreadRowProps = {
   layout: SidebarRowLayout;
   navigationParent?: string | undefined;
   variantAction: SidebarSweepAction;
-  /** Why the thread is in Needs you. It takes the place of the card's last line. */
+  /** Why the thread is in Needs you. */
   need?: string | undefined;
   settlementSupported: boolean;
   snoozeSupported: boolean;
@@ -1676,10 +1678,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           hasContent: (token) => nodeFor(token) !== null,
         },
   );
-  const needLine = props.need === undefined ? null : titleLine === "bottom" ? "middle" : "bottom";
-  const need = <span className="min-w-0 truncate text-sidebar-foreground">{props.need}</span>;
-  const middleFolds = resolvedLines.middle === null && needLine !== "middle";
-  const bottomFolds = resolvedLines.bottom === null && needLine !== "bottom";
+  const middleFolds = resolvedLines.middle === null;
+  const bottomFolds = resolvedLines.bottom === null;
   const tokensFor = (line: "top" | "middle" | "bottom") => resolvedLines[line] ?? [];
   // A time that ends the top line sits in the status slot, where hover swaps it for row controls.
   // Read from the layout: agents folded in from another line join after it.
@@ -1702,10 +1702,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           (titleWraps ? (titleGrows ? "min-h-5 items-start" : "h-10 items-start") : "h-5"),
       )}
     >
-      {needLine === "bottom" ? need : renderLine("bottom", tokensFor("bottom"))}
+      {renderLine("bottom", tokensFor("bottom"))}
     </div>
   );
-  const titleLineItems = needLine === "middle" ? need : renderLine("middle", tokensFor("middle"));
+  const titleLineItems = renderLine("middle", tokensFor("middle"));
+  const needLine =
+    props.need === undefined ? null : (
+      <div className="mt-0.5 h-4 truncate text-sidebar-foreground text-xs">{props.need}</div>
+    );
   // Matches the rendered height so content-visibility reserves the right space before a row paints.
   // A growing title is hinted at one line: a card that has not painted yet can be one line short.
   // Summed in px at the 16px default, then set in rem so the card grows with the interface font
@@ -1715,6 +1719,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     bottomFolds,
     titleLine,
     reservesWrappedTitle: titleWraps && !titleGrows,
+    hasNeed: props.need !== undefined,
   })}rem`;
   const shows = (id: SidebarRowItemId) => !props.layout.hidden.some((token) => token.id === id);
 
@@ -2138,7 +2143,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               {titleLineItems}
             </div>
           )}
+          {titleLine === "bottom" ? null : needLine}
           {metaLine}
+          {titleLine === "bottom" ? needLine : null}
         </div>
       </ThreadHoverCardTrigger>
     </li>
