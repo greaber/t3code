@@ -1,6 +1,12 @@
 <resources>
     <string name="app_name">T3 Code</string>
     <string name="thread_jump_to_bottom">Jump to bottom</string>
+    <string name="thread_settle">Settle</string>
+    <string name="thread_release_to_settle">Release to settle</string>
+    <string name="thread_settling">Settling…</string>
+    <string name="thread_settled">Thread settled</string>
+    <string name="thread_undo">Undo</string>
+    <string name="thread_move_to_inbox">Move to Inbox</string>
     <string name="thread_agent_update">Agent update</string>
     <string name="thread_partial_answer">Partial answer</string>
     <string name="thread_show_transcript">Show transcript</string>
@@ -15,6 +21,8 @@
     <string name="thread_dismiss_question">Dismiss</string>
     <string name="thread_steer_closes_question">Sending closes the question above without an answer.</string>
     <string name="new_thread_reasoning_effort">Reasoning effort</string>
+    <string name="new_thread_all_projects">All projects (%1$d)</string>
+    <string name="new_thread_fewer_projects">Show fewer</string>
     <string name="new_thread_provider_default_effort">Provider default</string>
     <string name="audio_record">Record audio</string>
     <string name="audio_optional_text">Add a message (optional)</string>

@@ -193,10 +193,11 @@ object T3Commands {
         put("title", title.trim())
     }
 
-    fun pinThread(threadId: String, pin: Boolean): JsonObject = buildJsonObject {
+    fun pinThread(threadId: String, pin: Boolean, orderKey: String? = null): JsonObject = buildJsonObject {
         put("type", if (pin) "thread.pin" else "thread.unpin")
         put("commandId", newCommandId())
         put("threadId", threadId)
+        if (pin && orderKey != null) put("orderKey", orderKey)
     }
 
     fun archiveThread(threadId: String, archive: Boolean): JsonObject = buildJsonObject {
@@ -212,6 +213,11 @@ object T3Commands {
         if (!settle) {
             put("reason", "user")
         }
+    }
+
+    fun undoSettleThread(threadId: String, unsettledAt: Long?): JsonObject {
+        val anchor = JsonPrimitive(unsettledAt?.let { Instant.ofEpochMilli(it).toString() })
+        return JsonObject(settleThread(threadId, false) + ("restoreUnsettledAt" to anchor))
     }
 
     fun snoozeThread(threadId: String, until: Long?): JsonObject = buildJsonObject {

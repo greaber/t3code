@@ -2,14 +2,17 @@ package codes.t3.android.ui.thread
 
 import android.widget.Toast
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import codes.t3.android.data.SidebarInfo
 import codes.t3.android.protocol.UserQuestion
 import codes.t3.android.protocol.ThreadSuggestion
 import codes.t3.android.sync.CommandQueuedOffline
@@ -25,6 +28,8 @@ internal fun threadActions(): ThreadActions {
 
 internal data class ThreadKey(val environmentId: String, val threadId: String)
 
+internal class SettleUndo(val key: ThreadKey, val pinned: Boolean, val sidebar: SidebarInfo)
+
 internal class QuestionDraft(val questions: List<UserQuestion>) {
     val choices = mutableStateOf(mapOf<String, List<String>>())
     val custom = mutableStateOf(questions.mapNotNull { q -> q.initialAnswer?.let { q.id to it } }.toMap())
@@ -34,6 +39,7 @@ internal class QuestionDraft(val questions: List<UserQuestion>) {
 internal class ThreadActions(private val showError: (String) -> Unit) : ViewModel() {
     private val drafts = mutableStateMapOf<ThreadKey, TextFieldValue>()
     private val sending = mutableStateMapOf<ThreadKey, Boolean>()
+    private val changingSettlement = mutableStateMapOf<ThreadKey, Boolean>()
     private val queueMode = mutableStateMapOf<ThreadKey, Boolean>()
     private val responding = mutableStateMapOf<Pair<ThreadKey, String>, Boolean>()
     private val answers = mutableMapOf<Pair<ThreadKey, String>, QuestionDraft>()
@@ -75,6 +81,34 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
     }
 
     fun isSending(key: ThreadKey) = sending[key] == true
+
+    fun isChangingSettlement(key: ThreadKey) = key in changingSettlement
+
+    var settleUndo by mutableStateOf<SettleUndo?>(null)
+        private set
+
+    fun dismissUndo(key: ThreadKey) {
+        if (settleUndo?.key == key) settleUndo = null
+    }
+
+    fun changeSettlement(
+        key: ThreadKey,
+        undo: SettleUndo? = null,
+        onSettled: () -> Boolean = { true },
+        change: suspend () -> Unit,
+    ) {
+        if (isChangingSettlement(key)) return
+        dismissUndo(key)
+        changingSettlement[key] = true
+        perform("Could not confirm the settled state change.") {
+            try {
+                change()
+                if (undo != null && onSettled()) settleUndo = undo
+            } finally {
+                changingSettlement.remove(key)
+            }
+        }
+    }
 
     /** A question that closed unanswered gives the text typed into it back to the message box. */
     fun returnAnswers(key: ThreadKey, requestId: String) {

@@ -38,6 +38,10 @@ Home follows the desktop sidebar’s default order. **Needs you** comes first, w
 
 Each card says what its agent asks you, waits for and recommends as a follow-up. **Ready to settle** means the work is done and nothing is left to add. A thread that waits longer than its agent expected returns to **Inbox**, marked as overdue. **New** means something happened since you last opened the thread. A bold title means the same, or that the thread needs something from you.
 
+Swipe left across a conversation until you see **Release to settle**, or choose **Settle** from the thread menu. Once the server confirms, you return to Home. Tap **Undo** to restore the thread, including a pin or an unexpired snooze. Later, you can still find it under **Settled** and choose **Move to Inbox**.
+
+**New Thread** shows five projects first on the selected server, starting with pinned projects and then the ones with the most recent thread activity. Tap **All projects** to see the rest.
+
 Messages go to the current thread’s agent. For suggestions from a watcher, **Discuss with watcher** opens the watcher’s thread and quotes the suggestion in a new draft if the message box is empty. Sent and dismissed suggestions remain in the conversation with their original choices.
 
 Open **Attention** to find questions and approvals, including those from child agents. With agent notifications enabled, questions and approvals alert you immediately. A thread that finishes working alerts you after five seconds if it stays idle. For a secret request, tap **Enter secret** and review who can use it before choosing **Save securely** or **Decline**. Values go directly to the connected server and stay out of chat and offline drafts. Use the web or desktop app for machine links.

@@ -171,6 +171,7 @@ internal fun ThreadScreen(
     scrollPositions: ThreadScrollPositions,
     actions: ThreadActions = threadActions(),
     onBack: () -> Unit,
+    onSettled: () -> Boolean,
     onOpenDiff: (envId: String, threadId: String) -> Unit,
     onOpenFiles: (envId: String, cwd: String, title: String) -> Unit,
     onOpenThread: (envId: String, threadId: String) -> Unit = { _, _ -> },
@@ -288,6 +289,19 @@ internal fun ThreadScreen(
     val audio = draft.audio
     BindComposerAudio(audio, audioModel)
     var sendingAudio by draft.sendingAudio
+    val settled = thread?.settledOverride == "settled"
+    val changingSettlement = actions.isChangingSettlement(key)
+    val canChangeSettlement = thread != null && thread?.archivedAt == null && !changingSettlement
+    val canSettle = canChangeSettlement && !settled && !sendingAudio && !audio.hasAudio
+    fun settle() {
+        if (!canSettle) return
+        val current = thread ?: return
+        actions.changeSettlement(
+            key, SettleUndo(key, current.pinnedAt != null, current.sidebar),
+            // A recording started while waiting for the server would be lost on navigation.
+            onSettled = { !sendingAudio && !audio.hasAudio && onSettled() },
+        ) { syncManager.toggleSettle(envId, threadId, true) }
+    }
     BackHandler(enabled = sendingAudio) {
         Toast.makeText(context, R.string.audio_sending, Toast.LENGTH_SHORT).show()
     }
@@ -555,17 +569,16 @@ internal fun ThreadScreen(
                                 },
                             )
                             DropdownMenuItem(
-                                text = { Text(if (thread?.settledOverride == "settled") "Move to Inbox" else "Settle") },
+                                text = {
+                                    Text(stringResource(if (settled) R.string.thread_move_to_inbox else R.string.thread_settle))
+                                },
                                 leadingIcon = { Icon(Icons.Outlined.CheckCircle, null, Modifier.size(18.dp)) },
+                                enabled = canSettle || (settled && canChangeSettlement),
                                 onClick = {
                                     headerMenuExpanded = false
-                                    actions.perform("Could not confirm the settled state.") {
-                                        syncManager.toggleSettle(
-                                            envId,
-                                            threadId,
-                                            thread?.settledOverride != "settled",
-                                        )
-                                    }
+                                    if (settled) actions.changeSettlement(key) {
+                                        syncManager.toggleSettle(envId, threadId, false)
+                                    } else settle()
                                 },
                             )
                             // Read here, not in the screen: a row changes with every child thread's update.
@@ -742,14 +755,15 @@ internal fun ThreadScreen(
             }
         },
     ) { innerPadding ->
-        LazyColumn(
+        ThreadTimelineList(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .nestedScroll(scroll)
                 .padding(innerPadding),
-            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            canSettle = canSettle,
+            settling = changingSettlement && !settled,
+            onSettle = { settle() },
         ) {
             if (historyCursor != null) {
                 item(key = "older") {

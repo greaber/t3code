@@ -1,10 +1,12 @@
 package codes.t3.android.ui.home
 
+import codes.t3.android.data.ProjectEntity
 import codes.t3.android.data.SidebarInfo
 import codes.t3.android.data.ThreadListRow
 import codes.t3.android.protocol.SNOOZE_INDEFINITELY
 import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.sync.MirrorRoutes
+import codes.t3.android.ui.newthread.projectsForNewThread
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
@@ -21,6 +23,25 @@ class SidebarTest {
 
     private fun arrange(vararg rows: ThreadListRow, now: Long = 1_000) =
         order.arrange(rows.toList(), routes, routes.activeIds, now)
+
+    @Test fun newThreadShowsPinnedThenRecentlyActiveProjectsOnTheSelectedServer() {
+        val sidebar = arrange(
+            row.copy(threadId = "old", projectId = "A", sidebar = SidebarInfo(activityAt = 10)),
+            row.copy(threadId = "recent", projectId = "T3", updatedAt = 50, settledOverride = "settled"),
+            row.copy(threadId = "older", projectId = "T3", updatedAt = 5),
+            row.copy(threadId = "elsewhere", projectId = "B", environmentId = "mesh"),
+            row.copy(threadId = "archived", projectId = "C", archivedAt = 800),
+        )
+        fun project(id: String) = ProjectEntity("phone", id, id, "/$id", null, null, null, null, 0)
+        val projects = listOf(
+            project("pinned").copy(pinnedAt = 1), project("A"), project("B"), project("C"),
+            project("T3"), project("archived").copy(archivedAt = 5), project("other").copy(environmentId = "mesh"),
+        )
+        assertEquals(
+            listOf("pinned", "T3", "A", "B", "C"),
+            projects.projectsForNewThread("phone", sidebar.projectActivity("phone")).map { it.projectId },
+        )
+    }
 
     @Test fun aFailureThatWokeTheThreadEarlyKeepsItsBadgeAfterTheScheduledWake() {
         val failed = row.copy(status = "failed", sidebar = SidebarInfo(snoozedAt = 100, snoozedUntil = 500, completedAt = 300))

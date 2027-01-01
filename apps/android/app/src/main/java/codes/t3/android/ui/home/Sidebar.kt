@@ -113,6 +113,14 @@ internal data class Sidebar(
 
     fun row(key: ThreadKey) = rows.find { it.thread.key == key }
 
+    fun projectActivity(envId: String): Map<String, Long> = buildMap {
+        for ((thread) in rows) {
+            if (thread.environmentId != envId || thread.archivedAt != null) continue
+            val activity = thread.sidebar.activityAt ?: thread.updatedAt
+            put(thread.projectId, maxOf(get(thread.projectId) ?: 0L, activity))
+        }
+    }
+
     fun needsYou(open: ThreadKey) = NeedsYou(
         need = row(open)?.takeIf { it.shelf == Shelf.NeedsYou }?.let {
             if (it.suggestion != null) NeedsYou.Need.Suggestion else NeedsYou.Need.Answer

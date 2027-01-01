@@ -217,6 +217,10 @@ private fun T3NavApp(
                     syncManager = syncManager,
                     scrollPositions = scrollPositions,
                     onBack = { navController.popBackStack() },
+                    onSettled = {
+                        navController.currentBackStackEntry === backStack &&
+                            navController.popBackStack("home", inclusive = false)
+                    },
                     onOpenDiff = { e, t ->
                         navController.navigate("diff/${NavArgCodec.encode(e)}/${NavArgCodec.encode(t)}")
                     },
