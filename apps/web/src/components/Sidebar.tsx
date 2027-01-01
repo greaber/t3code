@@ -1837,12 +1837,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     };
   };
 
-  // Folder rows only drag out to the composer; folders own their order, so nothing drops in the list.
-  const isContextDrag =
-    projectFolders !== null ||
-    dragState?.contextDrag === true ||
-    dragState?.activeSection === "working";
-  const dragTargetSection = isContextDrag ? null : (dragState?.targetSection ?? null);
+  // Only a drag that started in a sortable section can reorder, even if a suggestion clears mid-drag.
+  const isSorting =
+    dragState !== null &&
+    projectFolders === null &&
+    !dragState.contextDrag &&
+    dragState.activeSection !== "working";
+  const dragTargetSection = isSorting ? dragState.targetSection : null;
   const finishThreadDrag = (started: boolean) => {
     const contextOnly = contextDragRef.current?.contextOnly;
     dragSensorRef.current = null;
@@ -2108,13 +2109,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   }
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels the dnd-kit drag sensor when the dragged row leaves the list
   useEffect(() => {
-    if (
-      dragState !== null &&
-      !sidebarListItems.some((item) => item.kind === "thread" && item.key === dragState.activeKey)
-    ) {
-      cancelThreadDrag();
-    }
-  }, [cancelThreadDrag, dragState, sidebarListItems]);
+    const drag = contextDragRef.current;
+    if (!drag || !threadListRef.current) return;
+    const visible = drag.contextOnly
+      ? threadByKey.has(drag.key)
+      : sidebarListItems.some((item) => item.kind === "thread" && item.key === drag.key);
+    if (!visible) cancelThreadDrag();
+  }, [cancelThreadDrag, sidebarListItems, threadByKey]);
   // Only order, section, or draft changes need layout reads and motion.
   const listMotionLayoutKey = [
     needsYouThreads.map(threadShellKey).join("\n"),
@@ -2168,7 +2169,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         });
   const sidebarSortingStrategy = createSidebarSortingStrategy({
     items: sidebarListItems,
-    enabled: !isContextDrag,
+    enabled: isSorting,
     boundaryLabelHeight: SIDEBAR_DRAG_LABEL_HEIGHT,
     settledOrder: draggedSettledOrder,
     ...(draggedActiveOrder === undefined ? {} : { activeOrder: draggedActiveOrder }),
@@ -3622,7 +3623,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           {!isSearchingThreads ? (
             <DndContext
               sensors={dndSensors}
-              autoScroll={isContextDrag ? false : SIDEBAR_AUTO_SCROLL}
+              autoScroll={isSorting ? SIDEBAR_AUTO_SCROLL : false}
               collisionDetection={dndCollisionDetection}
               modifiers={dndModifiers}
               onDragStart={handleThreadDragStart}
@@ -3670,7 +3671,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         <SortableThreadRow
                           key={threadKey}
                           sortableId={threadKey}
-                          contextDrag={isContextDrag || need !== undefined}
+                          contextDrag={!isSorting}
                           sortableDisabled={
                             renamingThreadKey === threadKey ||
                             !draggableThreadKeys.has(threadKey) ||
@@ -3758,7 +3759,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         />
                       );
                     };
-                    const from = isContextDrag ? null : (dragState?.activeSection ?? null);
+                    const from = isSorting ? dragState.activeSection : null;
                     const items: ReactNode[] = [
                       <SidebarDraftBlock
                         key="draft-sessions"
