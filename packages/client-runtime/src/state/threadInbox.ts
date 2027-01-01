@@ -1,4 +1,5 @@
 // @effect-diagnostics globalTimers:off - Shelf placement timers run in web and native clients, outside an Effect runtime.
+import { MAX_TIMEOUT_MS } from "../clock.ts";
 import { threadRuntimeIsActive, type EnvironmentThreadShell } from "./models.ts";
 import { overdueAt, wantsDecision } from "./threadInboxStatus.ts";
 import { toSortableTimestamp } from "./threadSort.ts";
@@ -236,7 +237,7 @@ export function createInboxReturnTracker() {
         version++;
         for (const listener of listeners) listener();
       },
-      Math.max(0, next - clockMs()),
+      Math.min(Math.max(0, next - clockMs()), MAX_TIMEOUT_MS),
     );
   };
   return {

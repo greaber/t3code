@@ -12,7 +12,7 @@ export interface ClockStore<A> {
 }
 
 // setTimeout fires immediately for delays beyond a signed 32-bit int.
-const MAX_TIMEOUT_MS = 2_147_483_647;
+export const MAX_TIMEOUT_MS = 2_147_483_647;
 
 function makeTickStore<A>(read: () => A, periodMs: number): ClockStore<A> {
   let value = read();

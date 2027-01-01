@@ -114,6 +114,27 @@ describe("createInboxReturnTracker", () => {
     unsubscribe();
   });
 
+  it("sleeps until a deadline that is further away than a timer can wait", () => {
+    const tracker = createInboxReturnTracker();
+    const notify = vi.fn();
+    tracker.subscribe(notify);
+    const until = "2999-01-01T00:00:00.000Z";
+    tracker.observe([
+      {
+        ...thread("a", true),
+        inboxStatus: {
+          asks: [],
+          waitingFor: [{ what: "the fix", until }],
+          followUps: [],
+          askedAt: null,
+        },
+      },
+    ]);
+    vi.advanceTimersByTime(60_000);
+    expect(notify).not.toHaveBeenCalled();
+    tracker.observe(null);
+  });
+
   it("moves a thread whose run ended long ago at once, as after a reconnect", () => {
     const tracker = createInboxReturnTracker();
     const finished = {

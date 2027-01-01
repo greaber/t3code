@@ -558,19 +558,20 @@ it.effect("keeps what the agent tells the owner's inbox from guests", () =>
         threadId,
         status: { asks: ["Private ask"], waitingFor: [], followUps: [] },
       });
-    const call = (id: string, toolName: string) =>
-      writeItem(id, {
-        type: "dynamic_tool",
-        status: "completed",
-        toolName,
-        input: { asks: ["Private ask"], waitingFor: [], followUps: [] },
-      });
+    const status = { asks: ["Private ask"], waitingFor: [], followUps: [] };
+    const call = (id: string, toolName: string, input: unknown = status) =>
+      writeItem(id, { type: "dynamic_tool", status: "completed", toolName, input });
     yield* record("before");
     const saved = yield* call("item:inbox-before", "mcp__t3-code__t3_inbox_status");
     assert.isTrue(Exit.isFailure(yield* Effect.exit(guestShares.item(session, saved))));
     const stream = yield* guestShares.stream(session);
     yield* record("after");
     yield* call("item:inbox-after", "t3_inbox_status");
+    yield* call("item:inbox-suffixed", "mcp_t3-code_t3_inbox_status completed");
+    yield* call("item:inbox-proxied", "mcp_t3-code_tool_call", {
+      name: "t3_inbox_status",
+      arguments: status,
+    });
     yield* orchestrator.dispatch({
       type: "thread.guest-share.close",
       commandId: CommandId.make("close-after-inbox-status"),

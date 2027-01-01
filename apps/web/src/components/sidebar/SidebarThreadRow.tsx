@@ -1259,7 +1259,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       className={cn(
         "min-w-0 text-start text-sm transition-opacity motion-reduce:transition-none",
         sidebarRowItemFlexClassName({ id: "title", form: null, key: "title" }, titleStretches),
-        wantsAttention ? "font-medium" : "font-normal",
+        // The user has put settled and snoozed threads aside.
+        wantsAttention && variant !== "slim" ? "font-medium" : "font-normal",
         isRegeneratingTitle
           ? "relative truncate text-muted-foreground"
           : variant !== "slim"

@@ -217,9 +217,10 @@ const threadOf = (event: OrchestrationV2DomainEvent): OrchestrationV2AppThread |
   }
 };
 
+// A provider can add to a tool's name, or call the tool through a proxy that has the name in its input.
 const guestVisibleItem = (item: OrchestrationV2TurnItem) =>
   item.type === "dynamic_tool"
-    ? item.toolName?.endsWith("t3_inbox_status") !== true
+    ? !JSON.stringify([item.toolName, item.input]).includes("t3_inbox_status")
     : item.type !== "system_notice" || item.suggestionHistory === undefined;
 
 /** The owner's suggestion and inbox status are about the owner, so a guest gets neither. */
