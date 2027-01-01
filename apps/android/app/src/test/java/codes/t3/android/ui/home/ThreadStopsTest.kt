@@ -2,6 +2,7 @@ package codes.t3.android.ui.home
 
 import codes.t3.android.data.SidebarInfo
 import codes.t3.android.data.ThreadListRow
+import codes.t3.android.protocol.InboxStatus
 import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.sync.MirrorRoutes
 import kotlinx.serialization.json.Json
@@ -22,7 +23,7 @@ class ThreadStopsTest {
     private fun done(at: Long) = running.copy(status = "completed", sidebar = SidebarInfo(sidebarStatus = "completed", completedAt = at))
 
     private fun see(now: Long, vararg threads: ThreadListRow, connected: Set<String> = routes.activeIds): Long? =
-        alerts.observe(order.arrange(threads.toList(), routes, connected, now), now) { delivered.add(it.threadId) }
+        alerts.observe(order.arrange(threads.toList(), routes, connected, now), now) { delivered.add(it.thread.threadId) }
 
     @Test fun upgradedCacheWithoutShellMetadataDoesNotReplayOldFinishes() {
         see(0, done(1).copy(sidebar = SidebarInfo()))
@@ -130,6 +131,93 @@ class ThreadStopsTest {
         assertTrue(delivered.isEmpty())
         see(20_000, parent, returned)
         assertEquals(listOf("root"), delivered)
+    }
+
+    private fun ThreadListRow.says(status: InboxStatus) = copy(sidebar = sidebar.copy(inboxStatus = status))
+    private val wait = InboxStatus(waitingFor = listOf(InboxStatus.Wait("the import fix", 50_000)))
+
+    @Test fun aWaitingThreadStaysQuietUntilItHasSomethingForTheUser() {
+        fun run(vararg steps: Pair<Long, ThreadListRow>): List<String> {
+            val (order, alerts) = SidebarOrder() to ThreadStops()
+            val seen = mutableListOf<String>()
+            for ((now, t) in steps) alerts.observe(order.arrange(listOf(t), routes, routes.activeIds, now), now) { seen.add(it.thread.threadId) }
+            return seen
+        }
+        val woken = done(1_000).says(wait)
+        assertEquals(emptyList<String>(), run(0L to running, 1_000L to woken, 20_000L to woken))
+        assertEquals("pinned", emptyList<String>(), run(0L to running, 1_000L to woken.copy(pinnedAt = 1), 20_000L to woken.copy(pinnedAt = 1)))
+        val read = woken.copy(lastVisitedAt = 2_000)
+        assertEquals("overdue", listOf("root"), run(0L to running, 1_000L to woken, 53_000L to woken, 58_000L to woken))
+        assertEquals("overdue after it was read", listOf("root"), run(0L to running, 1_000L to read, 53_000L to read, 58_000L to read))
+        assertEquals("overdue after a restart", listOf("root"), run(9_000L to woken, 53_000L to woken, 58_000L to woken))
+        assertEquals("overdue before a restart", emptyList<String>(), run(53_000L to woken, 58_000L to woken))
+        val checked = woken.copy(sidebar = woken.sidebar.copy(quietStop = true))
+        assertEquals("overdue after a quiet check", listOf("root"), run(0L to running, 1_000L to checked, 53_000L to checked, 58_000L to checked))
+        val twice = done(1_000).says(InboxStatus(waitingFor = wait.waitingFor + InboxStatus.Wait("a review", 70_000)))
+        assertEquals("each wait that runs out", listOf("root", "root"),
+            run(0L to running, 1_000L to twice, 53_000L to twice, 58_000L to twice, 70_000L to twice, 75_000L to twice))
+        val busy = woken.copy(sidebar = woken.sidebar.copy(sidebarStatus = "idle"))
+        assertEquals("overdue while subagents work", listOf("root"), run(0L to running, 1_000L to busy, 53_000L to busy, 58_000L to busy))
+        val suggested = woken.copy(sidebar = woken.sidebar.copy(suggestionJson =
+            """{"id":"s","headline":"Merge it?","reason":"Checks passed.","drafts":[{"label":"Merge","text":"Merge it."}],"order":1}"""))
+        assertEquals("a suggestion", listOf("root"), run(0L to running, 1_000L to suggested, 9_000L to suggested))
+        val answered = woken.copy(lastVisitedAt = 500, sidebar = woken.sidebar.copy(answeredAt = 1_000))
+        assertEquals("an answer", listOf("root"), run(0L to running, 1_000L to answered, 9_000L to answered))
+        val offer = woken.says(wait.copy(followUps = listOf("clearer errors")))
+        assertEquals("a follow-up", listOf("root"), run(0L to running, 1_000L to offer, 9_000L to offer))
+    }
+
+    @Test fun aQuestionAlertsWhileBackgroundWorkGoesOn() {
+        val idle = done(1_000).let { it.copy(sidebar = it.sidebar.copy(sidebarStatus = "idle")) }
+        val asks = InboxStatus(asks = listOf("Which order?"), askedAt = 900)
+        see(0, running, running.copy(threadId = "quiet"))
+        for (now in listOf(1_000L, 9_000L)) see(now, idle.says(asks).copy(status = "running"), idle.copy(threadId = "quiet"))
+        assertTrue("its run goes on", delivered.isEmpty())
+        for (now in listOf(10_000L, 19_000L)) see(now, idle.says(asks), idle.copy(threadId = "quiet"))
+        assertEquals(listOf("root"), delivered)
+
+        fun woken(at: Long, asks: InboxStatus, status: String = "idle") = done(at).says(asks).let { it.copy(sidebar = it.sidebar.copy(sidebarStatus = status)) }
+        for (now in listOf(20_000L, 29_000L)) see(now, woken(20_000, asks))
+        assertEquals("a subagent returned, and nothing is new", 1, delivered.size)
+        val more = asks.copy(asks = asks.asks + "And when?")
+        for (now in listOf(30_000L, 39_000L)) see(now, woken(30_000, more))
+        assertEquals("another question", 2, delivered.size)
+        for (now in listOf(40_000L, 49_000L)) see(now, woken(40_000, more.copy(askedAt = 39_500)))
+        assertEquals("the same questions, asked again", 3, delivered.size)
+        for (now in listOf(50_000L, 59_000L)) see(now, woken(50_000, more.copy(askedAt = 39_500), "completed"))
+        assertEquals("all work is done", 4, delivered.size)
+    }
+
+    @Test fun onlyANewAskAlertsDuringASnooze() {
+        fun asked(at: Long) = done(1_000).let {
+            it.copy(sidebar = it.sidebar.copy(snoozedAt = 500, snoozedUntil = 90_000,
+                inboxStatus = InboxStatus(asks = listOf("Which order?"), askedAt = at)))
+        }
+        see(0, running, running.copy(threadId = "old"))
+        for (now in listOf(1_000L, 9_000L)) see(now, asked(900), asked(400).copy(threadId = "old"))
+        assertEquals(listOf("root"), delivered)
+    }
+
+    @Test fun theAlertSaysWhatTheCardSays() {
+        fun reason(thread: ThreadListRow) = order.arrange(listOf(thread), routes, routes.activeIds, 60_000).rows.single().stopReason()
+        val asks = InboxStatus(asks = listOf("Which order?", "And when?"), followUps = listOf("clearer errors"), askedAt = 1)
+        assertEquals("Which order?\nAnd when?\nFollow-up: clearer errors", reason(done(1).says(asks)))
+        assertEquals("Overdue: the import fix", reason(done(1).says(wait)))
+        val later = InboxStatus.Wait("a review", 90_000)
+        assertEquals("Overdue: the import fix\nFollow-up: clearer errors\nWaiting for: a review",
+            reason(done(1).says(InboxStatus(waitingFor = listOf(later) + wait.waitingFor, followUps = listOf("clearer errors")))))
+        val both = InboxStatus(asks = listOf("Which order?"), askedAt = 1, waitingFor = wait.waitingFor + InboxStatus.Wait("a review", 55_000))
+        assertEquals("the wait that just ran out comes first", "Overdue: a review\nWhich order?\nOverdue: the import fix", reason(done(1).says(both)))
+        assertEquals("only an answer", "Ready for review\nWaiting for: a review", reason(done(1).says(InboxStatus(waitingFor = listOf(later)))))
+        assertEquals("Ready to settle", reason(done(1).says(InboxStatus())))
+        assertEquals("its agent said nothing", "Ready for review · Settle or follow up", reason(done(1)))
+        assertEquals("Ready for review", reason(done(1).says(asks).copy(settledOverride = "settled", settledAt = 1)))
+        assertEquals("Thread failed · Review the error", reason(done(1).says(asks).let {
+            it.copy(status = "failed", sidebar = it.sidebar.copy(sidebarStatus = "failed"))
+        }))
+        fun planned(completedAt: Long) = reason(done(completedAt).says(wait).copy(interactionMode = "plan", hasActionablePlan = true))
+        assertEquals("Plan ready for review", planned(55_000))
+        assertEquals("the plan is old news", "Overdue: the import fix", planned(1))
     }
 
     @Test fun skipsStopsWithOutstandingInputHeldWorkOrDeliberateQuiet() {

@@ -15,23 +15,65 @@ import kotlinx.coroutines.flow.transformLatest
 // Match the desktop grace between a run ending and a continuation arriving.
 internal const val STOP_GRACE_MS = 5_000L
 
+/** When the thread last had news: a run ended, or a wait ran out. */
+private val SidebarRow.stoppedAt get() = maxOf(thread.sidebar.completedAt ?: 0L, overdueAt ?: 0L)
+
+private val SidebarRow.overdueIsNews get() = (overdueAt ?: 0L) > (thread.sidebar.completedAt ?: 0L)
+
+private val SidebarRow.background get() = remoteWorking || waiting || thread.runtime == "idle"
+
+/** Work goes on, and nothing needs the user before it ends. A question or an overdue wait does. */
+private val SidebarRow.held: Boolean
+    get() {
+        // Background work can also read as idle while a run goes on.
+        val needsUser = thread.status == "completed" && (asks || overdueAt != null)
+        return thread.sidebar.quietStop == true && !overdueIsNews || background && !needsUser ||
+            thread.runtime !in setOf("completed", "failed", "idle")
+    }
+
+/** What the thread says in an alert. What the alert is for goes before what the thread still waits for. */
+private val SidebarRow.lines: List<String>
+    get() {
+        val ranOut = thread.sidebar.inboxStatus?.waitingFor?.find { overdueIsNews && it.until == overdueAt }
+        val (waits, news) = facts.partition { it.kind == ThreadFact.Kind.Waiting }
+        return (listOfNotNull(ranOut?.let { "Overdue: ${it.what}" }) + news.map { it.text })
+            .ifEmpty { listOf("Ready for review") }.plus(waits.map { it.text }).distinct()
+    }
+
+/** Changes when the user is asked something or a wait runs out, even in the same words as before. */
+private val SidebarRow.news
+    get() = Triple(facts.filter { it.kind != ThreadFact.Kind.Waiting }, thread.sidebar.inboxStatus?.askedAt, overdueAt)
+
 private fun SidebarRow.stopSilenced(end: Long): Boolean {
     val info = thread.sidebar
     // Auto-settlement on merge uses the last activity time, even for an unread result.
     val acknowledged = (thread.lastVisitedAt ?: 0L) >= end ||
         thread.settledOverride == "settled" && thread.settledAt != end
+    val snoozedAt = info.snoozedAt ?: 0L
+    // A new ask ends the snooze, so its run is news.
     val snoozed = shelf == Shelf.Snoozed || info.snoozedUntil != null &&
-        end < info.snoozedUntil && end >= (info.snoozedAt ?: 0L)
+        end < info.snoozedUntil && end >= snoozedAt && (info.inboxStatus?.askedAt ?: 0L) <= snoozedAt
     return nested || shelf == Shelf.Archived || acknowledged || snoozed ||
         thread.hasPendingRequest && thread.pendingRequestKind != "auth_refresh" ||
         childRequest || info.hasGuestRequest == true
 }
 
+/** Says what the thread's card says, one line each. Android shows only the first until the user expands it. */
+internal fun SidebarRow.stopReason(): String = when {
+    thread.runtime == "failed" && !overdueIsNews -> "Thread failed · Review the error"
+    thread.planReady && !overdueIsNews -> "Plan ready for review"
+    facts.isNotEmpty() -> lines.joinToString("\n")
+    shelf == Shelf.Settled -> "Ready for review"
+    else -> "Ready for review · Settle or follow up"
+}
+
 internal class ThreadStops {
-    private data class Seen(val handled: Long, val pending: Long? = null, val deadline: Long? = null)
+    private data class Seen(
+        val handled: Long, val pending: Long? = null, val deadline: Long? = null, val said: Triple<List<ThreadFact>, Long?, Long?>? = null,
+    )
     private val seen = mutableMapOf<ThreadKey, Seen>()
 
-    fun observe(sidebar: Sidebar, now: Long, notify: (ThreadListRow) -> Unit): Long? {
+    fun observe(sidebar: Sidebar, now: Long, notify: (SidebarRow) -> Unit): Long? {
         var next = Long.MAX_VALUE
         val retained = mutableSetOf<ThreadKey>()
         for (row in sidebar.rows) {
@@ -40,7 +82,7 @@ internal class ThreadStops {
             retained.add(key)
             val previous = seen[key]
             val info = t.sidebar
-            val end = info.completedAt ?: 0L
+            val end = row.stoppedAt
             // A cached shell is a baseline for replay. Only a current list may start the timer.
             // Old databases and projection-only rows have no shell metadata to compare.
             if (t.environmentId !in sidebar.connected || info.sidebarStatus == null) {
@@ -49,19 +91,18 @@ internal class ThreadStops {
                 continue
             }
             val silent = row.stopSilenced(end)
-            val held = row.remoteWorking || info.quietStop == true ||
-                t.runtime != "completed" && t.runtime != "failed"
-            if (previous == null || silent || end <= previous.handled || held) {
+            if (previous == null || silent || end <= previous.handled || row.held) {
                 val handled = previous?.handled ?: 0L
-                seen[key] = Seen(if (previous == null || silent) maxOf(handled, end) else handled)
+                seen[key] = Seen(if (previous == null || silent) maxOf(handled, end) else handled, said = previous?.said)
                 continue
             }
             val deadline = previous.deadline?.takeIf { previous.pending == end } ?: (now + STOP_GRACE_MS)
             if (deadline <= now) {
-                seen[key] = Seen(end)
-                notify(t)
+                seen[key] = Seen(end, said = row.news)
+                // Each subagent that returns ends another run, which repeats the same question.
+                if (!row.background || row.news != previous.said) notify(row)
             } else {
-                seen[key] = Seen(previous.handled, end, deadline)
+                seen[key] = Seen(previous.handled, end, deadline, previous.said)
                 next = minOf(next, deadline)
             }
         }
@@ -77,29 +118,23 @@ internal suspend fun watchThreadStops(sync: T3SyncManager, sidebar: StateFlow<Si
         val stops = ThreadStops()
         sidebar.transformLatest { list ->
             do {
-                val ready = mutableListOf<ThreadListRow>()
+                val ready = mutableListOf<SidebarRow>()
                 val next = stops.observe(list, System.currentTimeMillis()) { ready.add(it) }
                 if (ready.isNotEmpty()) emit(ready)
                 if (next == null) break
                 delay((next - System.currentTimeMillis()).coerceAtLeast(1L))
             } while (true)
         }.collect { ready ->
-            for (thread in ready) {
+            for (row in ready) {
+                val thread = row.thread
                 val env = thread.environmentId
-                val end = thread.sidebar.completedAt ?: continue
+                val end = row.stoppedAt
                 val context = sync.db.threadContext(env, thread.projectId)
                 val latest = sidebar.value.rows.find { it.thread.key == thread.key } ?: continue
                 if (env !in sync.currentLists.value || sync.isFocused(env, thread.threadId) ||
-                    latest.remoteWorking || latest.stopSilenced(end) || latest.thread.sidebar.quietStop == true ||
-                    latest.thread.sidebar.completedAt != end || latest.thread.runtime != thread.runtime
+                    latest.held || latest.stopSilenced(end) || latest.stoppedAt != end || latest.thread.runtime != thread.runtime
                 ) continue
-                val reason = when {
-                    thread.runtime == "failed" -> "Thread failed · Review the error"
-                    thread.planReady -> "Plan ready for review"
-                    latest.shelf == Shelf.Settled -> "Ready for review"
-                    else -> "Ready for review · Settle or follow up"
-                }
-                sync.notifier.notifyThreadUpdate(env, thread.threadId, latest.thread.title, reason, context)
+                sync.notifier.notifyThreadUpdate(env, thread.threadId, latest.thread.title, latest.stopReason(), context)
             }
         }
     }
