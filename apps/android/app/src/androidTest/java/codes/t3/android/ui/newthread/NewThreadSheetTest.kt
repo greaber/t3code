@@ -3,6 +3,9 @@ package codes.t3.android.ui.newthread
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -103,5 +106,16 @@ class NewThreadSheetTest {
         compose.runOnIdle { shown = true }
         awaitText("Codex 2")
         checkEntries()
+
+        runBlocking { db.projects().delete(env, "Beta") }
+        compose.waitUntil { compose.onAllNodesWithText("Beta").fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithText("Alpha").assertIsNotSelected()
+        compose.onNodeWithText("Start Thread").assertIsNotEnabled()
+        compose.onNodeWithText("Alpha").performScrollTo().performClick()
+        compose.onNodeWithText("Start Thread").assertIsEnabled()
+
+        runBlocking { publish(codex) }
+        compose.waitUntil { compose.onAllNodesWithText("Claude").fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithText("Codex").assertIsNotSelected()
     }
 }

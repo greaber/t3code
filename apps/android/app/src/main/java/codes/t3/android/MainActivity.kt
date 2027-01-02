@@ -180,9 +180,9 @@ private fun T3NavApp(
     val scrollPositions = remember { ThreadScrollPositions() }
     var showNewThread by remember { mutableStateOf(false) }
 
-    fun openThread(envId: String, threadId: String) {
+    fun openThread(envId: String, threadId: String, replaceCurrent: Boolean = true) {
         navController.navigate("thread/${NavArgCodec.encode(envId)}/${NavArgCodec.encode(threadId)}") {
-            launchSingleTop = true
+            launchSingleTop = replaceCurrent
         }
     }
 
@@ -198,7 +198,7 @@ private fun T3NavApp(
             HomeScreen(
                 actions = actions,
                 syncManager = syncManager,
-                onOpenThread = ::openThread,
+                onOpenThread = { e, t -> openThread(e, t) },
                 onOpenSettings = { navController.navigate("settings") },
                 onOpenNewThread = { showNewThread = true },
             )
@@ -218,7 +218,8 @@ private fun T3NavApp(
                     envId = envId,
                     threadId = threadId,
                     syncManager = syncManager,
-                    onOpenThread = ::openThread,
+                    // Back returns to the conversation with the link.
+                    onOpenThread = { e, t -> if (e != envId || t != threadId) openThread(e, t, replaceCurrent = false) },
                     onOpenFile = { e, cwd, file ->
                         navController.navigate(
                             "file/${NavArgCodec.encode(e)}/${NavArgCodec.encode(cwd)}/${NavArgCodec.encode(file.path)}?line=${file.line ?: 0}",
@@ -245,7 +246,7 @@ private fun T3NavApp(
                                 "files/${NavArgCodec.encode(e)}/${NavArgCodec.encode(cwd)}/${NavArgCodec.encode(title.ifBlank { "Files" })}",
                             )
                         },
-                        onOpenThread = ::openThread,
+                        onOpenThread = { e, t -> openThread(e, t) },
                     )
                 }
             }

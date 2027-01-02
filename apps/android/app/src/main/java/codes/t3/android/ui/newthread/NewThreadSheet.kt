@@ -113,7 +113,10 @@ internal fun NewThreadSheet(
     val projects by remember(db) { db.projects().observeAll() }
         .collectAsStateWithLifecycle(initialValue = emptyList())
 
-    val selectedEnv = environments.firstOrNull { it.id == draft.environmentId } ?: environments.firstOrNull()
+    // A choice that is no longer offered stays empty until the user picks again. Falling back to
+    // another server, project or model would send the prompt somewhere the user didn't choose.
+    val selectedEnv = if (draft.environmentId == null) environments.firstOrNull()
+        else environments.firstOrNull { it.id == draft.environmentId }
     val selectedEnvId = selectedEnv?.id.orEmpty()
 
     // Take one snapshot per server so a run finishing doesn't move a project under the user's finger.
@@ -125,7 +128,8 @@ internal fun NewThreadSheet(
         activity?.let { projects.projectsForNewThread(selectedEnvId, it) }.orEmpty()
     }
     var showAllProjects by remember(selectedEnvId) { mutableStateOf(false) }
-    val selectedProject = envProjects.firstOrNull { it.projectId == draft.projectId } ?: envProjects.firstOrNull()
+    val selectedProject = if (draft.projectId == null) envProjects.firstOrNull()
+        else envProjects.firstOrNull { it.projectId == draft.projectId }
     val selectedProjectId = selectedProject?.projectId.orEmpty()
     val providerJson = key(selectedEnvId) {
         val json by remember(db, selectedEnvId) { db.environments().observeProvidersJson(selectedEnvId) }
@@ -138,22 +142,28 @@ internal fun NewThreadSheet(
             T3AuthClient.DefaultJson.decodeFromString(ListSerializer(ProviderOption.serializer()), raw)
         }.getOrDefault(emptyList())
     }
-    val activeProvider = providers.firstOrNull { it.instanceId == draft.instanceId }
-        ?: providers.firstOrNull { it.state == "ready" && it.models.isNotEmpty() }
-        ?: providers.firstOrNull()
-    val activeModels = activeProvider?.models.orEmpty()
-    val selectedModel = (activeModels.firstOrNull { it.slug == draft.model }
-        ?: activeModels.firstOrNull { it.isDefault }
-        ?: activeModels.firstOrNull())?.slug
-    LaunchedEffect(draft, selectedEnv?.id, selectedProject?.projectId, activeProvider?.instanceId, selectedModel) {
-        draft.keepDefaults(selectedEnv?.id, selectedProject?.projectId, activeProvider?.instanceId, selectedModel)
+    val activeProvider = if (draft.instanceId == null) {
+        providers.firstOrNull { it.state == "ready" && it.models.isNotEmpty() } ?: providers.firstOrNull()
+    } else {
+        providers.firstOrNull { it.instanceId == draft.instanceId }
     }
+    val activeModels = activeProvider?.models.orEmpty()
+    val selectedModel = if (draft.model == null) {
+        (activeModels.firstOrNull { it.isDefault } ?: activeModels.firstOrNull())?.slug
+    } else {
+        draft.model?.takeIf { slug -> activeModels.any { it.slug == slug } }
+    }
+    val usableProvider = activeProvider?.takeIf { it.state == "ready" && selectedModel != null }
+    LaunchedEffect(draft, selectedEnv?.id, selectedProject?.projectId, usableProvider?.instanceId, selectedModel) {
+        draft.keepDefaults(selectedEnv?.id, selectedProject?.projectId, usableProvider?.instanceId, selectedModel)
+    }
+    val projectDefault = selectedProject.takeIf { draft.instanceId == null }
     val launchInstanceId = if (selectedModel != null) {
         activeProvider?.instanceId.orEmpty()
     } else {
-        selectedProject?.defaultModelInstanceId.orEmpty()
+        projectDefault?.defaultModelInstanceId.orEmpty()
     }
-    val launchModel = selectedModel ?: selectedProject?.defaultModel.orEmpty()
+    val launchModel = selectedModel ?: projectDefault?.defaultModel.orEmpty()
     val launchProvider = providers.firstOrNull { it.instanceId == launchInstanceId }
     val effort = remember(launchProvider, launchModel) {
         launchProvider?.let { provider ->
@@ -263,7 +273,7 @@ internal fun NewThreadSheet(
         ) {
             Text("New Thread", style = MaterialTheme.typography.titleMedium, color = T3Colors.Foreground)
 
-            if (environments.size > 1) {
+            if (environments.size > 1 || (selectedEnv == null && environments.isNotEmpty())) {
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),

@@ -63,6 +63,7 @@ class MarkdownTest {
         assertEquals("Intro\n9.  First\n10.  Second\n•  Nested code\nNext", text.text)
         val indents = text.paragraphStyles.mapNotNull { it.item.textIndent }.map { it.firstLine.value to it.restLine.value }
         assertEquals(listOf(0f to 0f, 0f to 40f, 0f to 50f, 50f to 80f, 0f to 0f), indents)
+        assertEquals("☑  Done\n2.  Next", prose("1. [x] Done\n2. Next").text)
         val code = parse("1. Run\n\n   ```sh\n   ls\n   ```").last()
         assertEquals(MarkdownBlock.Code("sh", "ls", 40f), code)
     }
@@ -71,11 +72,22 @@ class MarkdownTest {
     fun plainTextStaysAsWritten() {
         assertEquals("Line one\nsnake_case_name, ~20 ms, ~30 ms, *.kt", prose("Line one\nsnake_case_name, ~20 ms, ~30 ms, *.kt").text)
         assertEquals("Use <name> here", prose("Use <name> here").text)
+        assertEquals("Keep this", prose("<!-- TODO --> Keep this").text)
         val anchor = prose("See [below](#details)")
         assertEquals("See below", anchor.text)
         assertTrue(anchor.getLinkAnnotations(0, anchor.length).isEmpty())
         val bare = prose("At https://t3.codes/a.")
         assertEquals("https://t3.codes/a", (bare.getLinkAnnotations(0, bare.length).single().item as LinkAnnotation.Url).url)
+    }
+
+    @Test
+    fun aLinkedImageOpensTheLink() {
+        val badge = prose("[![CI](https://img.example/ci.svg)](https://ci.example/run) ![](https://img.example/shots/)")
+        assertEquals("CI shots", badge.text)
+        assertEquals(
+            listOf("https://ci.example/run", "https://img.example/shots/"),
+            badge.getLinkAnnotations(0, badge.length).map { (it.item as LinkAnnotation.Url).url },
+        )
     }
 
     @Test
@@ -96,11 +108,14 @@ class MarkdownTest {
         assertEquals(MarkdownLink.File("src/a.kt", 7), markdownLink("src/a.kt#L7-L9"))
         assertEquals(MarkdownLink.File("README.md", 3), markdownLink("README.md:3"))
         assertEquals(MarkdownLink.File("/tmp/a.md", null), markdownLink("file:///tmp/a.md"))
+        assertEquals(MarkdownLink.File("/tmp/a.md", 4), markdownLink("file://localhost/tmp/a.md#l4"))
         // The ID holds its own percent escapes, which stay as written.
         assertEquals(MarkdownLink.Thread("env", "thread:mcp%3A9:1"), markdownLink("t3-thread://v2/env/thread:mcp%3A9:1"))
         assertEquals(MarkdownLink.Thread(null, "t1"), markdownLink("t3-thread://v1/t1"))
         assertEquals(MarkdownLink.Thread("env", "a b"), markdownLink("https://app.t3.codes/threads/env/a%20b"))
-        for (href in listOf("#top", "//host/share", "javascript:alert(1)", "intent://x", "t3-thread://v2/env", "")) {
+        val prompt = "https://app.t3.codes/threads/env/a?prompt=Hi"
+        assertEquals(MarkdownLink.Web(prompt), markdownLink(prompt))
+        for (href in listOf("#top", "//host/share", "file://host/share/a", "file:///%2Fhost/a", "https:// ", "javascript:alert(1)", "intent://x", "t3-thread://v2/env", "")) {
             assertNull(href, markdownLink(href))
         }
     }

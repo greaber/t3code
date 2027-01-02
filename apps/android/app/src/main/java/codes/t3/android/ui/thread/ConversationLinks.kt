@@ -36,7 +36,11 @@ internal fun ConversationLinks(
         object : UriHandler {
             override fun openUri(uri: String) {
                 when (val link = markdownLink(uri)) {
-                    is MarkdownLink.Web -> browser.openUri(link.url)
+                    is MarkdownLink.Web -> try {
+                        browser.openUri(link.url)
+                    } catch (_: IllegalArgumentException) {
+                        Toast.makeText(context, R.string.thread_link_failed, Toast.LENGTH_LONG).show()
+                    }
                     is MarkdownLink.File -> scope.launch { openFile(envId, workspace(), link) }
                     is MarkdownLink.Thread -> scope.launch {
                         val target = connectionTo(link.environmentId)

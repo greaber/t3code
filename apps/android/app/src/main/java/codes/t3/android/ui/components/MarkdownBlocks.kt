@@ -1,5 +1,6 @@
 package codes.t3.android.ui.components
 
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.ParagraphStyle
@@ -61,11 +62,13 @@ internal sealed interface MarkdownBlock {
         override val indent get() = 0f
     }
     data class Code(val language: String, val code: String, override val indent: Float) : MarkdownBlock
+    @Immutable
     data class Table(
         val rows: List<List<AnnotatedString>>,
         val alignments: List<TextAlign>,
         override val indent: Float,
     ) : MarkdownBlock
+    @Immutable
     data class Quote(val blocks: List<MarkdownBlock>, override val indent: Float) : MarkdownBlock
     data class Rule(override val indent: Float) : MarkdownBlock
 }
@@ -87,6 +90,7 @@ private val parser = Parser.builder()
 
 private val linkStyles = TextLinkStyles(SpanStyle(color = T3Colors.Info))
 private val lineBreakTag = Regex("<br\\s*/?>", RegexOption.IGNORE_CASE)
+private val htmlComment = Regex("<!--.*?-->", RegexOption.DOT_MATCHES_ALL)
 
 /** [markerWidth] measures a list marker in sp, so wrapped lines start below the item's text. */
 internal fun parseMarkdown(markdown: String, style: TextStyle, markerWidth: (String) -> Float): List<MarkdownBlock> =
@@ -123,18 +127,20 @@ private class MarkdownBuilder(private val style: TextStyle, private val markerWi
             is BlockQuote -> block(MarkdownBlock.Quote(MarkdownBuilder(style, markerWidth).build(node), indent))
             is TableBlock -> block(table(node, indent))
             is ThematicBreak -> block(MarkdownBlock.Rule(indent))
-            is HtmlBlock -> if (!node.literal.startsWith("<!--")) paragraph(indent, gap, marker) { append(node.literal.trimEnd()) }
+            is HtmlBlock -> node.literal.replace(htmlComment, "").trim().let { html ->
+                if (html.isNotEmpty()) paragraph(indent, gap, marker) { append(html) }
+            }
         }
     }
 
     private fun list(list: ListBlock, indent: Float, gap: Float) {
         val itemGap = if (list.isTight) TIGHT_GAP else PARAGRAPH_GAP
-        var number = (list as? OrderedList)?.markerStartNumber ?: 1
+        val start = (list as? OrderedList)?.markerStartNumber ?: 1
         list.children.forEachIndexed { index, item ->
             val task = item.firstChild as? TaskListItemMarker
             val marker = when {
                 task != null -> if (task.isChecked) "☑  " else "☐  "
-                list is OrderedList -> "${number++}.  "
+                list is OrderedList -> "${start + index}.  "
                 else -> "•  "
             }
             val contents = item.children.filter { it !is TaskListItemMarker }.toList()
@@ -214,10 +220,14 @@ private class MarkdownBuilder(private val style: TextStyle, private val markerWi
                 ),
             ) { append(node.literal) }
             is Link -> link(node.destination) { inlines(node, linked = true) }
-            is Image -> link(node.destination) {
-                if (node.firstChild == null) append(node.destination.substringAfterLast('/')) else inlines(node, linked = true)
+            is Image -> {
+                val label: AnnotatedString.Builder.() -> Unit = {
+                    if (node.firstChild != null) inlines(node, linked = true)
+                    else append(node.destination.trimEnd('/').substringAfterLast('/'))
+                }
+                if (linked) label() else link(node.destination, label)
             }
-            is HtmlInline -> append(if (lineBreakTag.matches(node.literal)) "\n" else node.literal)
+            is HtmlInline -> append(if (lineBreakTag.matches(node.literal)) "\n" else node.literal.replace(htmlComment, ""))
         }
     }
 

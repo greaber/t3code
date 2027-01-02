@@ -30,6 +30,7 @@ internal class NewThreadDraft {
         projectId = null
         instanceId = null
         model = null
+        efforts.clear()
     }
 
     fun selectModel(instance: String, slug: String?) {
@@ -39,19 +40,24 @@ internal class NewThreadDraft {
 
     fun effort(instance: String, model: String, offered: ProviderReasoningEffort): String? {
         val key = instance to model
-        return if (key in efforts) efforts[key] else offered.initialValue
+        val chosen = efforts[key]
+        val available = key in efforts && (chosen == null || offered.choices.any { it.id == chosen })
+        return if (available) chosen else offered.initialValue
     }
 
     fun selectEffort(instance: String, model: String, value: String?) {
         efforts[instance to model] = value
     }
 
-    /** Settles the defaults on screen, so a later server update can't swap them while the user types. */
+    /**
+     * Settles the defaults on screen, so a later server update can't swap them while the user types.
+     * [instance] is null while no provider is ready, which leaves the choice open.
+     */
     fun keepDefaults(environment: String?, project: String?, instance: String?, slug: String?) {
         if (environmentId == null) environmentId = environment
         if (environmentId != environment) return
         if (projectId == null) projectId = project
         if (instanceId == null) instanceId = instance
-        if (instanceId == instance && model == null) model = slug
+        if (instance != null && instanceId == instance && model == null) model = slug
     }
 }
