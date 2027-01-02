@@ -79,11 +79,12 @@ class MarkdownTest {
     }
 
     @Test
-    fun quoteNestingIsLimited() {
+    fun deepNestingIsLimited() {
         fun depth(blocks: List<MarkdownBlock>): Int =
             blocks.maxOfOrNull { if (it is MarkdownBlock.Quote) 1 + depth(it.blocks) else 0 } ?: 0
         assertEquals(2, depth(parse(">> Twice")))
         assertTrue(depth(parse(">".repeat(5_000) + " Deep")) <= 16)
+        assertTrue("Deep" in prose("*a ".repeat(5_000) + "Deep" + " b*".repeat(5_000)).text)
     }
 
     @Test

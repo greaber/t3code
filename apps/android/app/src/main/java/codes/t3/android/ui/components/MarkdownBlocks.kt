@@ -80,8 +80,9 @@ private val parser = Parser.builder()
             AutolinkExtension.builder().linkTypes(AutolinkType.URL).build(),
         ),
     )
-    // Each nested quote is a nested layout, and a long line of ">" would overflow the stack.
+    // Rendering recurses into quotes and emphasis, so a long line of ">" or "*" would overflow the stack.
     .maxOpenBlockParsers(16)
+    .maxInlineNesting(32)
     .build()
 
 private val linkStyles = TextLinkStyles(SpanStyle(color = T3Colors.Info))
