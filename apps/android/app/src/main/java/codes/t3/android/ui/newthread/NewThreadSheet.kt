@@ -158,7 +158,8 @@ internal fun NewThreadSheet(
     LaunchedEffect(draft, selectedEnv?.id, selectedProject?.projectId, activeProvider?.instanceId, selectedModel) {
         draft.keepDefaults(selectedEnv?.id, selectedProject?.projectId, activeProvider?.instanceId, selectedModel)
     }
-    val projectDefault = selectedProject.takeIf { draft.instanceId == null }
+    // Only for a server that offers no models to show. Otherwise the user would start a model they can't see.
+    val projectDefault = selectedProject.takeIf { draft.instanceId == null && providers.all { it.models.isEmpty() } }
     val launchInstanceId = if (selectedModel != null) {
         activeProvider?.instanceId.orEmpty()
     } else {

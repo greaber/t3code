@@ -63,6 +63,8 @@ class NewThreadSheetTest {
         }
         awaitText("Codex")
         compose.onNodeWithText("Codex").assertIsNotSelected()
+        // This row shows whenever Start Thread has a model, here the project's default.
+        compose.onNodeWithText("Reasoning effort").assertDoesNotExist()
         runBlocking { publish(codex.copy(state = "error"), claude) }
         compose.waitUntil { draft.model == "sonnet" }
         compose.onNodeWithText("Claude").assertIsSelected()
@@ -72,7 +74,7 @@ class NewThreadSheetTest {
     fun addServer() = runBlocking {
         db.environments().upsert(EnvironmentEntity(env, "Test server", "http://127.0.0.1:9", ""))
         db.projects().upsertAll(listOf("Alpha", "Beta").map {
-            ProjectEntity(env, it, it, "/$it", null, null, null, null, 1)
+            ProjectEntity(env, it, it, "/$it", "claude", "opus", null, null, 1)
         })
         publish(codex, claude)
     }
