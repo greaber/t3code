@@ -7,6 +7,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import codes.t3.android.sync.WorkspaceQueries
+import codes.t3.android.ui.components.MarkdownLink
 import codes.t3.android.ui.theme.T3Theme
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -55,5 +56,20 @@ class FileBrowserTest {
         compose.onNodeWithText("Preview truncated", substring = true).assertIsDisplayed()
         compose.onNodeWithText("First part").assertIsDisplayed()
         compose.runOnIdle { assertEquals(1, listings) }
+    }
+
+    @Test
+    fun aLinkedFileOpensAtItsLine() {
+        val queries = WorkspaceQueries { _, payload ->
+            assertEquals("/other/a.kt", payload.getValue("relativePath").jsonPrimitive.content)
+            buildJsonObject {
+                put("contents", (1..500).joinToString("\n") { "Line $it" })
+                put("truncated", false)
+            }
+        }
+        compose.setContent { T3Theme { LinkedFile("/project", MarkdownLink.File("/other/a.kt", 300), queries) {} } }
+        compose.onNodeWithText("a.kt").assertIsDisplayed()
+        compose.onNodeWithText("Line 300").assertIsDisplayed()
+        compose.onNodeWithText("Line 1").assertDoesNotExist()
     }
 }

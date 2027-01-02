@@ -46,6 +46,9 @@ class MirrorRoutingTest {
         assertEquals("server-desktop", routes.sourceId(desktop.id))
         assertEquals(routes.sourceId(desktop.id), routes.sourceId(meshDesktop.id))
         assertEquals("laptop", routes.sourceId(sleeping.id))
+        val offline = desktop.copy(connectionState = "offline")
+        assertEquals(meshDesktop, routes.connectionTo("server-desktop", listOf(offline, sleeping, meshDesktop)))
+        assertNull(routes.connectionTo("server-elsewhere", servers))
         assertNull(routes.sourceId("env:waiting-for-first-config"))
         assertEquals(emptyList<EnvironmentSummary>(), routes.resumeTargets(servers, "server-desktop"))
     }

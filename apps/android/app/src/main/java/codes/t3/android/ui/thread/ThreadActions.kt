@@ -18,6 +18,7 @@ import codes.t3.android.protocol.UserQuestion
 import codes.t3.android.protocol.ThreadSuggestion
 import codes.t3.android.sync.CommandQueuedOffline
 import codes.t3.android.ui.home.Shelf
+import codes.t3.android.ui.newthread.NewThreadDraft
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -45,6 +46,7 @@ internal class QuestionDraft(val questions: List<UserQuestion>) {
 // Owned above the navigation graph. Leaving a screen must not cancel an action the user submitted.
 internal class ThreadActions(private val showError: (String) -> Unit) : ViewModel() {
     private val drafts = mutableStateMapOf<ThreadKey, TextFieldValue>()
+    var newThread by mutableStateOf(NewThreadDraft())
     private val sending = mutableStateMapOf<ThreadKey, Boolean>()
     private val changingSettlement = mutableStateMapOf<ThreadKey, Boolean>()
     private val queueMode = mutableStateMapOf<ThreadKey, Boolean>()

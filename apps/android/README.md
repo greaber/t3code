@@ -28,7 +28,7 @@ JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
 
 ## Drafts, delivery and updates
 
-Each conversation keeps its unsent text, cursor position, dispatch mode and unfinished answers while you switch threads or servers. Drafts stay in memory and can be lost when Android closes the app. Tap the conversation title to sync again.
+Each conversation keeps its unsent text, cursor position, dispatch mode and unfinished answers while you switch threads or servers. **New Thread** also keeps its text and choices when you close it. Drafts stay in memory and can be lost when Android closes the app. Tap the conversation title to sync again.
 
 The phone saves submitted text messages and question answers and retries interrupted sends. Use **Cancel message** or **Cancel answer** until delivery starts. Before sending an answer, the phone checks that the same question is still open. If the question closed or changed, you can copy or discard your answer. **Stop retrying on this phone** stops local retries once delivery has started. The server or relay may already have the message. Check the conversation before sending it again.
 
@@ -41,6 +41,8 @@ Each card says what its agent asks you, waits for and recommends as a follow-up.
 Swipe left across a conversation until you see **Release to settle**, or choose **Settle** from the thread menu. Start away from the screen edge to avoid Android’s Back gesture. Once the server confirms, you return to Home. Tap **Undo** to restore the thread, including its position, pin or active snooze. Later, you can still find it under **Settled** and choose **Move to Inbox**.
 
 **New Thread** shows five projects first on the selected server, starting with pinned projects and then the ones with the most recent thread activity. The first is selected by default. Tap **All projects** to see the rest.
+
+Tap a link in a message to open a web page, a file on the server or another thread. Swipe sideways on a wide table to see the rest of it.
 
 Messages go to the current thread’s agent. For suggestions from a watcher, **Discuss with watcher** opens the watcher’s thread and quotes the suggestion in a new draft if the message box is empty. Sent and dismissed suggestions remain in the conversation with their original choices.
 

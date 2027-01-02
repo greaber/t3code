@@ -21,6 +21,8 @@
     <string name="thread_output_unavailable">Output unavailable. Close and reopen to retry.</string>
     <string name="thread_output_previous">Previous page</string>
     <string name="thread_output_next">Next page</string>
+    <string name="thread_link_failed">No app on this phone can open that link.</string>
+    <string name="thread_link_unknown_server">That thread is on a server this phone isn’t connected to.</string>
     <string name="thread_dismiss_question">Dismiss</string>
     <string name="thread_steer_closes_question">Sending closes the question above without an answer.</string>
     <string name="new_thread_reasoning_effort">Reasoning effort</string>

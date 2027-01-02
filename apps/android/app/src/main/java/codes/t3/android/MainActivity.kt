@@ -31,12 +31,16 @@ import androidx.navigation.navArgument
 import codes.t3.android.protocol.T3LinkNative
 import codes.t3.android.sync.T3Notifier
 import codes.t3.android.sync.T3SyncManager
+import codes.t3.android.ui.components.MarkdownLink
 import codes.t3.android.ui.home.HomeScreen
+import codes.t3.android.ui.newthread.NewThreadDraft
 import codes.t3.android.ui.newthread.NewThreadSheet
 import codes.t3.android.ui.review.DiffScreen
 import codes.t3.android.ui.review.FilesScreen
+import codes.t3.android.ui.review.LinkedFile
 import codes.t3.android.ui.settings.SettingsScreen
 import codes.t3.android.ui.theme.T3Theme
+import codes.t3.android.ui.thread.ConversationLinks
 import codes.t3.android.ui.thread.ThreadScreen
 import codes.t3.android.ui.thread.ThreadScrollPositions
 import codes.t3.android.ui.thread.threadActions
@@ -176,9 +180,9 @@ private fun T3NavApp(
     val scrollPositions = remember { ThreadScrollPositions() }
     var showNewThread by remember { mutableStateOf(false) }
 
-    fun openThread(envId: String, threadId: String) {
+    fun openThread(envId: String, threadId: String, replaceCurrent: Boolean = true) {
         navController.navigate("thread/${NavArgCodec.encode(envId)}/${NavArgCodec.encode(threadId)}") {
-            launchSingleTop = true
+            launchSingleTop = replaceCurrent
         }
     }
 
@@ -194,7 +198,7 @@ private fun T3NavApp(
             HomeScreen(
                 actions = actions,
                 syncManager = syncManager,
-                onOpenThread = ::openThread,
+                onOpenThread = { e, t -> openThread(e, t) },
                 onOpenSettings = { navController.navigate("settings") },
                 onOpenNewThread = { showNewThread = true },
             )
@@ -210,28 +214,41 @@ private fun T3NavApp(
             val envId = NavArgCodec.decode(backStack.arguments?.getString("envId").orEmpty())
             val threadId = NavArgCodec.decode(backStack.arguments?.getString("threadId").orEmpty())
             key(envId, threadId) {
-                ThreadScreen(
-                    actions = actions,
+                ConversationLinks(
                     envId = envId,
                     threadId = threadId,
                     syncManager = syncManager,
-                    scrollPositions = scrollPositions,
-                    onBack = { navController.popBackStack() },
-                    onSettled = {
-                        navController.currentDestination?.route == "home" ||
-                            (navController.currentBackStackEntry === backStack &&
-                                navController.popBackStack("home", inclusive = false))
-                    },
-                    onOpenDiff = { e, t ->
-                        navController.navigate("diff/${NavArgCodec.encode(e)}/${NavArgCodec.encode(t)}")
-                    },
-                    onOpenFiles = { e, cwd, title ->
+                    // Back returns to the conversation with the link.
+                    onOpenThread = { e, t -> if (e != envId || t != threadId) openThread(e, t, replaceCurrent = false) },
+                    onOpenFile = { e, cwd, file ->
                         navController.navigate(
-                            "files/${NavArgCodec.encode(e)}/${NavArgCodec.encode(cwd)}/${NavArgCodec.encode(title.ifBlank { "Files" })}",
+                            "file/${NavArgCodec.encode(e)}/${NavArgCodec.encode(cwd)}/${NavArgCodec.encode(file.path)}?line=${file.line ?: 0}",
                         )
                     },
-                    onOpenThread = ::openThread,
-                )
+                ) {
+                    ThreadScreen(
+                        actions = actions,
+                        envId = envId,
+                        threadId = threadId,
+                        syncManager = syncManager,
+                        scrollPositions = scrollPositions,
+                        onBack = { navController.popBackStack() },
+                        onSettled = {
+                            navController.currentDestination?.route == "home" ||
+                                (navController.currentBackStackEntry === backStack &&
+                                    navController.popBackStack("home", inclusive = false))
+                        },
+                        onOpenDiff = { e, t ->
+                            navController.navigate("diff/${NavArgCodec.encode(e)}/${NavArgCodec.encode(t)}")
+                        },
+                        onOpenFiles = { e, cwd, title ->
+                            navController.navigate(
+                                "files/${NavArgCodec.encode(e)}/${NavArgCodec.encode(cwd)}/${NavArgCodec.encode(title.ifBlank { "Files" })}",
+                            )
+                        },
+                        onOpenThread = { e, t -> openThread(e, t) },
+                    )
+                }
             }
         }
 
@@ -272,6 +289,30 @@ private fun T3NavApp(
             )
         }
 
+        composable(
+            route = "file/{envId}/{cwd}/{path}?line={line}",
+            arguments = listOf(
+                navArgument("envId") { type = NavType.StringType },
+                navArgument("cwd") { type = NavType.StringType },
+                navArgument("path") { type = NavType.StringType },
+                navArgument("line") {
+                    type = NavType.IntType
+                    defaultValue = 0
+                },
+            ),
+        ) { backStack ->
+            val envId = NavArgCodec.decode(backStack.arguments?.getString("envId").orEmpty())
+            val cwd = NavArgCodec.decode(backStack.arguments?.getString("cwd").orEmpty())
+            val path = NavArgCodec.decode(backStack.arguments?.getString("path").orEmpty())
+            val line = backStack.arguments?.getInt("line")?.takeIf { it > 0 }
+            LinkedFile(
+                cwd = cwd,
+                file = MarkdownLink.File(path, line),
+                queries = syncManager.workspace(envId),
+                onBack = { navController.popBackStack() },
+            )
+        }
+
         composable("settings") {
             SettingsScreen(
                 syncManager = syncManager,
@@ -283,8 +324,15 @@ private fun T3NavApp(
     if (showNewThread) {
         NewThreadSheet(
             syncManager = syncManager,
-            onThreadCreated = ::openThread,
-            onDismiss = { showNewThread = false },
+            draft = actions.newThread,
+            onThreadCreated = { envId, threadId ->
+                actions.newThread = NewThreadDraft()
+                openThread(envId, threadId)
+            },
+            onDismiss = {
+                showNewThread = false
+                if (actions.newThread.prompt.text.isBlank()) actions.newThread = NewThreadDraft()
+            },
         )
     }
 }
