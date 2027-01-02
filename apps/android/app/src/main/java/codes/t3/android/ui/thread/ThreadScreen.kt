@@ -153,7 +153,7 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonObject
 
 // A files or diff screen removes the composer from composition while its navigation entry stays alive.
-private class ThreadComposerDraft(envId: String, threadId: String) : ViewModel() {
+internal class ThreadComposerDraft(envId: String, threadId: String) : ViewModel() {
     val audio = ComposerAudio(viewModelScope, envId, threadId)
     val sendingAudio = mutableStateOf(false)
 
@@ -161,6 +161,10 @@ private class ThreadComposerDraft(envId: String, threadId: String) : ViewModel()
         audio.discard()
     }
 }
+
+@Composable
+internal fun threadComposerDraft(envId: String, threadId: String) =
+    viewModel<ThreadComposerDraft>(key = "${envId.length}:$envId:$threadId") { ThreadComposerDraft(envId, threadId) }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -281,9 +285,7 @@ internal fun ThreadScreen(
             .flowOn(Dispatchers.Default)
     }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-    val draft = viewModel<ThreadComposerDraft>(key = "${envId.length}:$envId:$threadId") {
-        ThreadComposerDraft(envId, threadId)
-    }
+    val draft = threadComposerDraft(envId, threadId)
     val composerValue = actions.value(key)
     val audioModel = providers.audioModel(thread?.providerInstanceId, thread?.model)
     val audio = draft.audio

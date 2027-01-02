@@ -125,7 +125,7 @@ private class MarkdownBuilder(private val style: TextStyle, private val markerWi
             is FencedCodeBlock -> block(MarkdownBlock.Code(node.info.orEmpty().substringBefore(' '), node.literal.trimEnd(), indent))
             is IndentedCodeBlock -> block(MarkdownBlock.Code("", node.literal.trimEnd(), indent))
             is BlockQuote -> block(MarkdownBlock.Quote(MarkdownBuilder(style, markerWidth).build(node), indent))
-            is TableBlock -> block(table(node, indent))
+            is TableBlock -> table(node, indent)?.let(::block)
             is ThematicBreak -> block(MarkdownBlock.Rule(indent))
             is HtmlBlock -> node.literal.replace(htmlComment, "").trim().let { html ->
                 if (html.isNotEmpty()) paragraph(indent, gap, marker) { append(html) }
@@ -180,14 +180,21 @@ private class MarkdownBuilder(private val style: TextStyle, private val markerWi
         paragraph(indent, HEADING_GAP, marker, scale) { withStyle(SpanStyle(fontWeight = weight)) { inlines(node) } }
     }
 
-    private fun table(node: TableBlock, indent: Float): MarkdownBlock.Table {
+    private fun table(node: TableBlock, indent: Float): MarkdownBlock.Table? {
         val rows = node.children.flatMap { it.children }.filterIsInstance<TableRow>().map { row ->
             row.children.filterIsInstance<TableCell>().toList()
         }.toList()
+        // The parser accepts a lone "|" as a header without cells, and headers shorter than their rows.
+        val columns = rows.maxOf { it.size }
+        if (columns == 0) return null
         return MarkdownBlock.Table(
-            rows = rows.map { row -> row.map { cell -> AnnotatedString.Builder().apply { inlines(cell) }.toAnnotatedString() } },
-            alignments = rows.first().map {
-                when (it.alignment) {
+            rows = rows.map { row ->
+                List(columns) { column ->
+                    AnnotatedString.Builder().apply { row.getOrNull(column)?.let { inlines(it) } }.toAnnotatedString()
+                }
+            },
+            alignments = List(columns) { column ->
+                when (rows.firstNotNullOfOrNull { it.getOrNull(column) }?.alignment) {
                     TableCell.Alignment.CENTER -> TextAlign.Center
                     TableCell.Alignment.RIGHT -> TextAlign.End
                     else -> TextAlign.Start

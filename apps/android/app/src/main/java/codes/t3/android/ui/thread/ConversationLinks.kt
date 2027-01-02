@@ -32,7 +32,8 @@ internal fun ConversationLinks(
     val scope = rememberCoroutineScope()
     val openThread by rememberUpdatedState(onOpenThread)
     val openFile by rememberUpdatedState(onOpenFile)
-    val links = remember(envId, threadId, syncManager, browser) {
+    val draft = threadComposerDraft(envId, threadId)
+    val links = remember(envId, threadId, syncManager, browser, draft) {
         object : UriHandler {
             override fun openUri(uri: String) {
                 when (val link = markdownLink(uri)) {
@@ -42,7 +43,10 @@ internal fun ConversationLinks(
                         Toast.makeText(context, R.string.thread_link_failed, Toast.LENGTH_LONG).show()
                     }
                     is MarkdownLink.File -> scope.launch { openFile(envId, workspace(), link) }
-                    is MarkdownLink.Thread -> scope.launch {
+                    // Settling the other thread goes Home, which would cancel this thread's upload.
+                    is MarkdownLink.Thread -> if (draft.sendingAudio.value) {
+                        Toast.makeText(context, R.string.audio_sending, Toast.LENGTH_SHORT).show()
+                    } else scope.launch {
                         val target = connectionTo(link.environmentId)
                         if (target != null) openThread(target, link.threadId)
                         else Toast.makeText(context, R.string.thread_link_unknown_server, Toast.LENGTH_LONG).show()

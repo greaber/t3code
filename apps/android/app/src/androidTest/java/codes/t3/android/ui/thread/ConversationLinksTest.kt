@@ -20,7 +20,9 @@ class ConversationLinksTest {
         val env = UUID.randomUUID().toString()
         val opened = mutableListOf<Any>()
         lateinit var links: UriHandler
+        lateinit var composer: ThreadComposerDraft
         compose.setContent {
+            composer = threadComposerDraft(env, "thread")
             ConversationLinks(
                 env, "thread", app.syncManager,
                 onOpenThread = { server, thread -> opened += server to thread },
@@ -35,6 +37,8 @@ class ConversationLinksTest {
         compose.waitUntil { opened.size == 1 }
         open("/d/repo/a.kt:42")
         compose.waitUntil { opened.size == 2 }
+        compose.runOnIdle { composer.sendingAudio.value = true }
+        open("t3-thread://v1/here")
         assertEquals(listOf(env to "here", env to MarkdownLink.File("/d/repo/a.kt", 42)), opened)
     }
 }

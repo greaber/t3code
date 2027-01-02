@@ -28,6 +28,7 @@ import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.builtins.ListSerializer
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -48,6 +49,24 @@ class NewThreadSheetTest {
     private suspend fun publish(vararg providers: ProviderOption) = db.environments().updateProvidersJson(
         env, T3AuthClient.DefaultJson.encodeToString(ListSerializer(ProviderOption.serializer()), providers.toList()),
     )
+
+    @Test
+    fun nothingIsPreselectedUntilAProviderIsReady() {
+        runBlocking { publish(codex.copy(state = "error"), claude.copy(state = "error")) }
+        val draft = NewThreadDraft()
+        compose.setContent {
+            T3Theme { NewThreadSheet(app.syncManager, draft, onThreadCreated = { _, _ -> }, onDismiss = {}) }
+        }
+        compose.waitForIdle()
+        if (compose.onAllNodesWithText("Test server").fetchSemanticsNodes().isNotEmpty()) {
+            compose.onNodeWithText("Test server").performClick()
+        }
+        awaitText("Codex")
+        compose.onNodeWithText("Codex").assertIsNotSelected()
+        runBlocking { publish(codex.copy(state = "error"), claude) }
+        compose.waitUntil { draft.model == "sonnet" }
+        compose.onNodeWithText("Claude").assertIsSelected()
+    }
 
     @Before
     fun addServer() = runBlocking {
@@ -117,5 +136,9 @@ class NewThreadSheetTest {
         runBlocking { publish(codex) }
         compose.waitUntil { compose.onAllNodesWithText("Claude").fetchSemanticsNodes().isEmpty() }
         compose.onNodeWithText("Codex").assertIsNotSelected()
+
+        // Tapping the selected provider again must not reopen the choice of model.
+        repeat(2) { compose.onNodeWithText("Codex").performScrollTo().performClick() }
+        compose.runOnIdle { assertEquals("astra", draft.model) }
     }
 }

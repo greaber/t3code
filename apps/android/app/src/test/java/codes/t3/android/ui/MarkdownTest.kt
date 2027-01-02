@@ -46,6 +46,16 @@ class MarkdownTest {
     }
 
     @Test
+    fun brokenTablesStayRectangular() {
+        assertEquals(emptyList<MarkdownBlock>(), parse("|\n|---|"))
+        for (source in listOf("| |\n|---|\n| a |", "| a |\n|---|---|\n| b | c |", "|\n|---|\n| a |")) {
+            for (table in parse(source).filterIsInstance<MarkdownBlock.Table>()) {
+                assertTrue(source, table.rows.all { it.size == table.alignments.size })
+            }
+        }
+    }
+
+    @Test
     fun columnsShrinkToFitAndScrollOnlyWhenTheyWouldBeUnreadable() {
         fun widths(words: List<Int>, lines: List<Int>) = tableColumnWidths(words, lines, available = 400, readable = 80..140, widest = 220)
         // Room to spare goes to every column, and the last one ends at the edge.
@@ -102,6 +112,7 @@ class MarkdownTest {
     @Test
     fun linksNameWebPagesFilesAndThreads() {
         assertEquals(MarkdownLink.Web("https://t3.codes/a:1"), markdownLink("https://t3.codes/a:1"))
+        assertEquals(MarkdownLink.Web("https://t3.codes/a%20b"), markdownLink("https://t3.codes/a b"))
         assertEquals(MarkdownLink.File("/d/repo/a b+c.kt", 42), markdownLink("/d/repo/a%20b+c.kt:42"))
         assertEquals(MarkdownLink.File("/d/repo/a.kt", 42), markdownLink("/d/repo/a.kt:42-50"))
         assertEquals(MarkdownLink.File("/d/repo/a.kt", 42), markdownLink("/d/repo/a.kt:42:7"))

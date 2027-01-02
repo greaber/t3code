@@ -13,7 +13,7 @@ internal sealed interface MarkdownLink {
 private const val THREAD_V1 = "t3-thread://v1/"
 private const val THREAD_V2 = "t3-thread://v2/"
 private val hostedThread = Regex("^https://app\\.t3\\.codes/threads/([\\w%.-]+)/([\\w%.-]+)$")
-private val webLink = Regex("^(https?://|mailto:)\\S+", RegexOption.IGNORE_CASE)
+private val webLink = Regex("^(https?://|mailto:)\\S.*", RegexOption.IGNORE_CASE)
 private val otherScheme = Regex("^[A-Za-z][A-Za-z0-9+.-]+:(?!\\d).*")
 private val filePosition = Regex("^(.+?)(?::(\\d+)(?:[:-]\\d+)*)?$")
 private val lineAnchor = Regex("^L(\\d+).*", RegexOption.IGNORE_CASE)
@@ -30,7 +30,7 @@ internal fun markdownLink(href: String): MarkdownLink? {
         // Thread IDs can contain percent escapes of their own, so only the hosted form is decoded.
         href.startsWith(THREAD_V1) -> threadLink(null, href.removePrefix(THREAD_V1))
         href.startsWith(THREAD_V2) -> href.removePrefix(THREAD_V2).let { threadLink(it.substringBefore('/'), it.substringAfter('/', "")) }
-        webLink.matches(href) -> MarkdownLink.Web(href)
+        webLink.matches(href) -> MarkdownLink.Web(href.replace(" ", "%20"))
         else -> fileLink(href)
     }
 }

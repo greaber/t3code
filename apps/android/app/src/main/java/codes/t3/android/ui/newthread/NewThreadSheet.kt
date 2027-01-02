@@ -95,6 +95,8 @@ internal fun List<ProjectEntity>.projectPreview(selected: ProjectEntity?): List<
     return if (selected == null || selected in first) first else first.dropLast(1) + selected
 }
 
+private val ProviderOption.defaultModel get() = (models.firstOrNull { it.isDefault } ?: models.firstOrNull())?.slug
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun NewThreadSheet(
@@ -143,19 +145,18 @@ internal fun NewThreadSheet(
         }.getOrDefault(emptyList())
     }
     val activeProvider = if (draft.instanceId == null) {
-        providers.firstOrNull { it.state == "ready" && it.models.isNotEmpty() } ?: providers.firstOrNull()
+        providers.firstOrNull { it.state == "ready" && it.models.isNotEmpty() }
     } else {
         providers.firstOrNull { it.instanceId == draft.instanceId }
     }
     val activeModels = activeProvider?.models.orEmpty()
     val selectedModel = if (draft.model == null) {
-        (activeModels.firstOrNull { it.isDefault } ?: activeModels.firstOrNull())?.slug
+        activeProvider?.defaultModel
     } else {
         draft.model?.takeIf { slug -> activeModels.any { it.slug == slug } }
     }
-    val usableProvider = activeProvider?.takeIf { it.state == "ready" && selectedModel != null }
-    LaunchedEffect(draft, selectedEnv?.id, selectedProject?.projectId, usableProvider?.instanceId, selectedModel) {
-        draft.keepDefaults(selectedEnv?.id, selectedProject?.projectId, usableProvider?.instanceId, selectedModel)
+    LaunchedEffect(draft, selectedEnv?.id, selectedProject?.projectId, activeProvider?.instanceId, selectedModel) {
+        draft.keepDefaults(selectedEnv?.id, selectedProject?.projectId, activeProvider?.instanceId, selectedModel)
     }
     val projectDefault = selectedProject.takeIf { draft.instanceId == null }
     val launchInstanceId = if (selectedModel != null) {
@@ -334,7 +335,7 @@ internal fun NewThreadSheet(
                 }
             }
 
-            if (activity != null && envProjects.isEmpty()) {
+            if (selectedEnv != null && activity != null && envProjects.isEmpty()) {
                 Text(
                     text = "No projects on ${selectedEnv?.label ?: "this server"} yet. Tap Add project to browse folders.",
                     style = MaterialTheme.typography.bodySmall,
@@ -375,7 +376,7 @@ internal fun NewThreadSheet(
                         FilterChip(
                             selected = provider.instanceId == activeProvider?.instanceId,
                             enabled = !launching && !audio.recording,
-                            onClick = { draft.selectModel(provider.instanceId, null) },
+                            onClick = { draft.selectModel(provider.instanceId, provider.defaultModel) },
                             label = { Text(provider.label) },
                         )
                     }
