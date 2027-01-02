@@ -70,15 +70,19 @@ internal sealed interface MarkdownBlock {
     data class Rule(override val indent: Float) : MarkdownBlock
 }
 
-private val parser = Parser.builder().extensions(
-    listOf(
-        TablesExtension.create(),
-        TaskListItemsExtension.create(),
-        // A single tilde usually means "about", as in ~20 ms.
-        StrikethroughExtension.builder().requireTwoTildes(true).build(),
-        AutolinkExtension.builder().linkTypes(AutolinkType.URL).build(),
-    ),
-).build()
+private val parser = Parser.builder()
+    .extensions(
+        listOf(
+            TablesExtension.create(),
+            TaskListItemsExtension.create(),
+            // A single tilde usually means "about", as in ~20 ms.
+            StrikethroughExtension.builder().requireTwoTildes(true).build(),
+            AutolinkExtension.builder().linkTypes(AutolinkType.URL).build(),
+        ),
+    )
+    // Each nested quote is a nested layout, and a long line of ">" would overflow the stack.
+    .maxOpenBlockParsers(16)
+    .build()
 
 private val linkStyles = TextLinkStyles(SpanStyle(color = T3Colors.Info))
 private val lineBreakTag = Regex("<br\\s*/?>", RegexOption.IGNORE_CASE)

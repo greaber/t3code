@@ -79,6 +79,14 @@ class MarkdownTest {
     }
 
     @Test
+    fun quoteNestingIsLimited() {
+        fun depth(blocks: List<MarkdownBlock>): Int =
+            blocks.maxOfOrNull { if (it is MarkdownBlock.Quote) 1 + depth(it.blocks) else 0 } ?: 0
+        assertEquals(2, depth(parse(">> Twice")))
+        assertTrue(depth(parse(">".repeat(5_000) + " Deep")) <= 16)
+    }
+
+    @Test
     fun linksNameWebPagesFilesAndThreads() {
         assertEquals(MarkdownLink.Web("https://t3.codes/a:1"), markdownLink("https://t3.codes/a:1"))
         assertEquals(MarkdownLink.File("/d/repo/a b+c.kt", 42), markdownLink("/d/repo/a%20b+c.kt:42"))
