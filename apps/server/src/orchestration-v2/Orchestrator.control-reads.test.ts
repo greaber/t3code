@@ -2481,6 +2481,30 @@ it.effect("starts, finishes and follows up a task without reading the parent's h
     addHistory("messages", "message_id");
     addHistory("provider_turns", "provider_turn_id", ["run_attempt_id"]);
     assert.isAtMost(readSteps(), shortSteps * 1.1);
+    // The first result is reserved but has no message yet. Finishing the follow-up only
+    // needs to add its ID, even when the earlier report is large.
+    const next = (yield* projections.getThreadRecords(childThreadId, ["runs"])).runs.at(-1)!;
+    yield* projections.apply({
+      id: EventId.make("event:long-parent:follow-up-completed"),
+      type: "run.updated",
+      threadId: childThreadId,
+      runId: next.id,
+      occurredAt: now,
+      payload: { ...next, status: "completed", completedAt: now },
+    });
+    statements.length = 0;
+    yield* orchestrator.recoverDelegatedTasks.pipe(recordStatements);
+    const { runs } = yield* projections.getThreadRecords(parentThreadId, ["runs"]);
+    assert.deepEqual(runs[0]?.delegatedCompletion?.delivery?.taskIds, [task.id, followUp!.id]);
+    assert.isFalse(
+      statements.some(
+        ([query, params]) =>
+          query.includes("FROM orchestration_v2_projection_subagents") &&
+          params.some(
+            (param) => typeof param === "string" && param.includes(JSON.stringify(task.id)),
+          ),
+      ),
+    );
   }).pipe(Effect.provide(layerTest)),
 );
 

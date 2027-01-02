@@ -96,6 +96,7 @@ type LaunchedWith = Pick<
 /** The thread the box launches for the task, which the test finishes. */
 interface TimelineEntry {
   readonly id: TurnItemId;
+  readonly updatedAt?: DateTime.Utc;
   readonly runId: RunId;
   readonly text: string;
   readonly type: "assistant_message" | "error";
@@ -504,7 +505,11 @@ const boxToolkitLayer = (thread: BoxThread) => {
           ]
         )
           // Position 0 is the task's prompt, which the follower reads past.
-          .map((entry, index) => ({ ...entry, position: index + 1 }));
+          .map((entry, index) => ({
+            updatedAt: DateTime.makeUnsafe(0),
+            ...entry,
+            position: index + 1,
+          }));
         const visible =
           options.itemId === undefined
             ? replies.filter(
@@ -515,7 +520,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
           .filter((entry) => entry.position > (options.afterPosition ?? -1))
           .slice(0, yield* Ref.get(thread.pageSize));
         return {
-          items: matching.map(({ id, runId: itemRunId, text, position, type }) => ({
+          items: matching.map(({ id, runId: itemRunId, text, position, type, updatedAt }) => ({
             position,
             visibility: "local" as const,
             sourceThreadId: threadId,
@@ -534,7 +539,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
               title: null,
               startedAt: DateTime.makeUnsafe(0),
               completedAt: DateTime.makeUnsafe(0),
-              updatedAt: DateTime.makeUnsafe(0),
+              updatedAt,
               ...(type === "error"
                 ? { type, failure: { message: text } }
                 : {
@@ -2087,6 +2092,57 @@ it.effect.each([
       Effect.provideService(FetchHttpClient.Fetch, fetch),
     );
   }),
+);
+
+it.effect.each(["removed", "edited", "reassigned"] as const)(
+  "rereads the whole delegated reply when its item is %s between pages",
+  (change) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers).pipe(
+          Effect.provideService(RemoteDelegation.FollowRetrySchedule, Schedule.recurs(1)),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        const delegated = yield* delegateToBox(a);
+        yield* Ref.set(thread.holdRefill, true);
+        yield* Ref.set(thread.reply, "old ".repeat(6_000));
+        yield* Ref.set(thread.status, "completed");
+        yield* Deferred.succeed(thread.finished, undefined);
+        yield* Deferred.await(thread.readStarted);
+        const replacement: TimelineEntry = {
+          id: TurnItemId.make("item:replacement"),
+          type: "assistant_message",
+          runId: boxRunId,
+          text: "Complete replacement.",
+        };
+        const changed = {
+          ...replacement,
+          id: TurnItemId.make("item:reply"),
+          text: "new ".repeat(6_000),
+        };
+        yield* Ref.set(
+          thread.timeline,
+          change === "removed"
+            ? [replacement]
+            : change === "edited"
+              ? [{ ...changed, updatedAt: DateTime.makeUnsafe(1) }]
+              : [replacement, { ...changed, runId: boxLaterRunId }],
+        );
+        yield* Deferred.succeed(thread.releaseRead, undefined);
+        expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
+          status: "completed",
+          result: change === "edited" ? changed.text : replacement.text,
+        });
+        expect(yield* Ref.get(thread.waitedFor)).toEqual([boxRunId, boxRunId]);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("keeps a successful remote reply despite an error item in the run's activity", () =>
