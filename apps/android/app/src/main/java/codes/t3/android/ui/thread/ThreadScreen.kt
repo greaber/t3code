@@ -1225,13 +1225,7 @@ private fun TimelineItemRow(
                     }
                     item.title?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = T3Colors.Accent) }
                     if (item.text.isNotBlank()) {
-                        SelectionContainer {
-                            Text(
-                                text = item.text,
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = T3Colors.Foreground,
-                            )
-                        }
+                        MarkdownText(markdown = item.text)
                     }
                     item.recordingTranscripts?.forEach { transcript ->
                         var expanded by remember(item.itemId, transcript.attachmentId) { mutableStateOf(false) }
@@ -1389,7 +1383,7 @@ private fun CollapsibleWorkCard(
     groupKey: String? = null,
 ) {
     val expanded = scroll.isExpanded(item.itemId) ?: (item.type == "todo_list")
-    val report = item.type == "subagent" || item.type == "notification"
+    val report = item.type == "subagent" || item.type == "notification" || item.type == "reasoning"
     val command = item.type == "command_execution"
     val toggle = Modifier.clickable {
         scroll.setExpanded(item.itemId, !expanded, hasContent = command || item.text.isNotBlank(), groupKey = groupKey)
@@ -1454,7 +1448,8 @@ private fun CollapsibleWorkCard(
                 return@Column
             }
             if (report) {
-                MarkdownText(markdown = item.text, modifier = body)
+                val typography = MaterialTheme.typography
+                MarkdownText(item.text, body, style = if (item.type == "reasoning") typography.bodyMedium else typography.bodyLarge)
                 return@Column
             }
             Text(
@@ -1599,7 +1594,7 @@ internal fun PendingRequestCard(
             val answers = T3Commands.userInputAnswers(questions, choices, custom)
             for (q in questions) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(q.question, style = MaterialTheme.typography.bodyMedium, color = T3Colors.Foreground)
+                    MarkdownText(q.question, style = MaterialTheme.typography.bodyMedium)
                     if (q.multiSelect) {
                         Text("Select all that apply", style = MaterialTheme.typography.labelSmall, color = T3Colors.Muted)
                     }

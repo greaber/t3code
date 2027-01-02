@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -27,222 +28,109 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import codes.t3.android.ui.theme.T3Colors
-
-private sealed interface MarkdownBlock {
-    data class Prose(val text: String) : MarkdownBlock
-    data class Code(val language: String, val code: String) : MarkdownBlock
-}
-
-private fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
-    val blocks = mutableListOf<MarkdownBlock>()
-    val lines = raw.lines()
-    val proseBuf = StringBuilder()
-    val codeBuf = StringBuilder()
-    var inCode = false
-    var codeLang = ""
-
-    fun flushProse() {
-        val text = proseBuf.toString().trimEnd()
-        if (text.isNotEmpty()) blocks.add(MarkdownBlock.Prose(text))
-        proseBuf.setLength(0)
-    }
-
-    for (line in lines) {
-        val trimmed = line.trimStart()
-        if (trimmed.startsWith("```")) {
-            if (!inCode) {
-                flushProse()
-                inCode = true
-                codeLang = trimmed.removePrefix("```").trim()
-                codeBuf.setLength(0)
-            } else {
-                blocks.add(MarkdownBlock.Code(codeLang, codeBuf.toString().trimEnd()))
-                codeBuf.setLength(0)
-                inCode = false
-                codeLang = ""
-            }
-        } else if (inCode) {
-            codeBuf.appendLine(line)
-        } else {
-            proseBuf.appendLine(line)
-        }
-    }
-    if (inCode) {
-        blocks.add(MarkdownBlock.Code(codeLang, codeBuf.toString().trimEnd()))
-    } else {
-        flushProse()
-    }
-    return blocks
-}
-
-private fun renderInlineMarkdown(text: String): AnnotatedString = buildAnnotatedString {
-    val lines = text.lines()
-    lines.forEachIndexed { lineIdx, rawLine ->
-        val line = when {
-            rawLine.startsWith("### ") -> {
-                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = T3Colors.Foreground)) {
-                    append(rawLine.removePrefix("### "))
-                }
-                if (lineIdx < lines.lastIndex) append("\n")
-                return@forEachIndexed
-            }
-            rawLine.startsWith("## ") -> {
-                withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontSize = 16.sp, color = T3Colors.Foreground)) {
-                    append(rawLine.removePrefix("## "))
-                }
-                if (lineIdx < lines.lastIndex) append("\n")
-                return@forEachIndexed
-            }
-            rawLine.startsWith("# ") -> {
-                withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontSize = 18.sp, color = T3Colors.Foreground)) {
-                    append(rawLine.removePrefix("# "))
-                }
-                if (lineIdx < lines.lastIndex) append("\n")
-                return@forEachIndexed
-            }
-            rawLine.startsWith("- ") || rawLine.startsWith("* ") -> "• " + rawLine.drop(2)
-            else -> rawLine
-        }
-
-        var i = 0
-        while (i < line.length) {
-            when {
-                line.startsWith("**", i) -> {
-                    val end = line.indexOf("**", i + 2)
-                    if (end != -1) {
-                        withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = T3Colors.Foreground)) {
-                            append(line.substring(i + 2, end))
-                        }
-                        i = end + 2
-                    } else {
-                        append("**")
-                        i += 2
-                    }
-                }
-                line[i] == '`' -> {
-                    val end = line.indexOf('`', i + 1)
-                    if (end != -1) {
-                        withStyle(
-                            SpanStyle(
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 13.sp,
-                                background = T3Colors.SurfaceElevated,
-                                color = T3Colors.Accent,
-                            ),
-                        ) {
-                            append(" ${line.substring(i + 1, end)} ")
-                        }
-                        i = end + 1
-                    } else {
-                        append('`')
-                        i++
-                    }
-                }
-                line[i] == '*' && i + 1 < line.length && line[i + 1] != ' ' -> {
-                    val end = line.indexOf('*', i + 1)
-                    if (end != -1) {
-                        withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                            append(line.substring(i + 1, end))
-                        }
-                        i = end + 1
-                    } else {
-                        append('*')
-                        i++
-                    }
-                }
-                else -> {
-                    append(line[i])
-                    i++
-                }
-            }
-        }
-        if (lineIdx < lines.lastIndex) append("\n")
-    }
-}
 
 @Composable
 fun MarkdownText(
     markdown: String,
     modifier: Modifier = Modifier,
     textColor: Color = T3Colors.Foreground,
+    style: TextStyle = MaterialTheme.typography.bodyLarge,
 ) {
-    val context = LocalContext.current
-    val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val blocks = remember(markdown, style, measurer, density) {
+        parseMarkdown(markdown, style) { marker ->
+            with(density) { measurer.measure(marker, style).size.width.toSp().value }
+        }
+    }
+    SelectionContainer(modifier = modifier) { MarkdownBlocks(blocks, style, textColor) }
+}
 
-    SelectionContainer(modifier = modifier) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (block in blocks) {
-                when (block) {
-                    is MarkdownBlock.Prose -> {
-                        val annotated = remember(block.text) { renderInlineMarkdown(block.text) }
-                        Text(
-                            text = annotated,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = textColor,
-                        )
-                    }
-                    is MarkdownBlock.Code -> {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(T3Colors.CodeBackground)
-                                .border(1.dp, T3Colors.Border, RoundedCornerShape(10.dp)),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(T3Colors.Surface)
-                                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Text(
-                                    text = block.language.ifEmpty { "code" },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = T3Colors.Muted,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                                IconButton(
-                                    onClick = { copyToClipboard(context, "Code", block.code) },
-                                    modifier = Modifier.size(28.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.ContentCopy,
-                                        contentDescription = "Copy code",
-                                        tint = T3Colors.Muted,
-                                        modifier = Modifier.size(15.dp),
-                                    )
-                                }
-                            }
-                            Text(
-                                text = block.code,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(10.dp),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 12.5.sp,
-                                lineHeight = 18.sp,
-                                color = T3Colors.Foreground,
-                            )
-                        }
-                    }
-                }
+@Composable
+private fun MarkdownBlocks(blocks: List<MarkdownBlock>, style: TextStyle, color: Color, modifier: Modifier = Modifier) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        blocks.forEachIndexed { index, block ->
+            val indented = with(LocalDensity.current) { Modifier.padding(start = block.indent.sp.toDp()) }
+            when (block) {
+                is MarkdownBlock.Prose -> Text(
+                    text = block.text,
+                    modifier = if (index > 0 && block.startsWithHeading) Modifier.padding(top = 6.dp) else Modifier,
+                    style = style.copy(fontSize = 1.sp),
+                    color = color,
+                )
+                is MarkdownBlock.Code -> CodeCard(block, indented)
+                is MarkdownBlock.Table -> MarkdownTable(block, style, color, indented)
+                is MarkdownBlock.Quote -> MarkdownBlocks(
+                    blocks = block.blocks,
+                    style = style,
+                    color = T3Colors.Muted,
+                    modifier = indented
+                        .drawBehind { drawRect(T3Colors.Border, size = size.copy(width = 3.dp.toPx())) }
+                        .padding(start = 12.dp),
+                )
+                is MarkdownBlock.Rule -> HorizontalDivider(indented.padding(vertical = 4.dp), color = T3Colors.Border)
             }
         }
+    }
+}
+
+@Composable
+private fun CodeCard(block: MarkdownBlock.Code, modifier: Modifier) {
+    val context = LocalContext.current
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(T3Colors.CodeBackground)
+            .border(1.dp, T3Colors.Border, RoundedCornerShape(10.dp)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(T3Colors.Surface)
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = block.language.ifEmpty { "code" },
+                style = MaterialTheme.typography.labelSmall,
+                color = T3Colors.Muted,
+                fontFamily = FontFamily.Monospace,
+            )
+            IconButton(
+                onClick = { copyToClipboard(context, "Code", block.code) },
+                modifier = Modifier.size(28.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.ContentCopy,
+                    contentDescription = "Copy code",
+                    tint = T3Colors.Muted,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+        }
+        Text(
+            text = block.code,
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(10.dp),
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.5.sp,
+            lineHeight = 18.sp,
+            color = T3Colors.Foreground,
+        )
     }
 }
 

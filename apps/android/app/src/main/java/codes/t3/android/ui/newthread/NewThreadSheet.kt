@@ -59,7 +59,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import codes.t3.android.R
@@ -69,7 +68,6 @@ import codes.t3.android.protocol.ProviderOption
 import codes.t3.android.protocol.ProviderOptionSelection
 import codes.t3.android.protocol.RpcFailureException
 import codes.t3.android.protocol.T3AuthClient
-import codes.t3.android.protocol.ThreadLaunchAttempt
 import codes.t3.android.protocol.ThreadLaunchDraft
 import codes.t3.android.protocol.WorkspaceCatalog
 import codes.t3.android.protocol.WorktreeBase
@@ -99,8 +97,9 @@ internal fun List<ProjectEntity>.projectPreview(selected: ProjectEntity?): List<
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun NewThreadSheet(
+internal fun NewThreadSheet(
     syncManager: T3SyncManager,
+    draft: NewThreadDraft,
     onThreadCreated: (envId: String, threadId: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -114,12 +113,8 @@ fun NewThreadSheet(
     val projects by remember(db) { db.projects().observeAll() }
         .collectAsStateWithLifecycle(initialValue = emptyList())
 
-    var selectedEnvId by remember { mutableStateOf("") }
-    LaunchedEffect(environments) {
-        if (selectedEnvId.isBlank() || environments.none { it.id == selectedEnvId }) {
-            selectedEnvId = environments.firstOrNull()?.id.orEmpty()
-        }
-    }
+    val selectedEnv = environments.firstOrNull { it.id == draft.environmentId } ?: environments.firstOrNull()
+    val selectedEnvId = selectedEnv?.id.orEmpty()
 
     // Take one snapshot per server so a run finishing doesn't move a project under the user's finger.
     var activity by remember(selectedEnvId) { mutableStateOf<Map<String, Long>?>(null) }
@@ -130,19 +125,8 @@ fun NewThreadSheet(
         activity?.let { projects.projectsForNewThread(selectedEnvId, it) }.orEmpty()
     }
     var showAllProjects by remember(selectedEnvId) { mutableStateOf(false) }
-    var selectedProjectId by remember(selectedEnvId) { mutableStateOf("") }
-    LaunchedEffect(envProjects, selectedEnvId) {
-        if (selectedProjectId.isBlank() || envProjects.none { it.projectId == selectedProjectId }) {
-            selectedProjectId = envProjects.firstOrNull()?.projectId.orEmpty()
-        }
-    }
-
-    val selectedEnv = remember(environments, selectedEnvId) {
-        environments.firstOrNull { it.id == selectedEnvId }
-    }
-    val selectedProject = remember(envProjects, selectedProjectId) {
-        envProjects.firstOrNull { it.projectId == selectedProjectId }
-    }
+    val selectedProject = envProjects.firstOrNull { it.projectId == draft.projectId } ?: envProjects.firstOrNull()
+    val selectedProjectId = selectedProject?.projectId.orEmpty()
     val providerJson = key(selectedEnvId) {
         val json by remember(db, selectedEnvId) { db.environments().observeProvidersJson(selectedEnvId) }
             .collectAsStateWithLifecycle(initialValue = null)
@@ -154,34 +138,29 @@ fun NewThreadSheet(
             T3AuthClient.DefaultJson.decodeFromString(ListSerializer(ProviderOption.serializer()), raw)
         }.getOrDefault(emptyList())
     }
-    val defaultProvider = remember(providers) {
-        providers.firstOrNull { it.state == "ready" && it.models.isNotEmpty() } ?: providers.firstOrNull()
+    val activeProvider = providers.firstOrNull { it.instanceId == draft.instanceId }
+        ?: providers.firstOrNull { it.state == "ready" && it.models.isNotEmpty() }
+        ?: providers.firstOrNull()
+    val activeModels = activeProvider?.models.orEmpty()
+    val selectedModel = (activeModels.firstOrNull { it.slug == draft.model }
+        ?: activeModels.firstOrNull { it.isDefault }
+        ?: activeModels.firstOrNull())?.slug
+    LaunchedEffect(draft, selectedEnv?.id, selectedProject?.projectId, activeProvider?.instanceId, selectedModel) {
+        draft.keepDefaults(selectedEnv?.id, selectedProject?.projectId, activeProvider?.instanceId, selectedModel)
     }
-    var selectedInstanceId by remember(selectedEnvId, defaultProvider) {
-        mutableStateOf(defaultProvider?.instanceId.orEmpty())
-    }
-    val activeProvider = providers.firstOrNull { it.instanceId == selectedInstanceId } ?: defaultProvider
-    var selectedModel by remember(activeProvider) {
-        mutableStateOf(
-            activeProvider?.models?.firstOrNull { it.isDefault }?.slug
-                ?: activeProvider?.models?.firstOrNull()?.slug.orEmpty(),
-        )
-    }
-    val launchInstanceId = if (selectedModel.isNotBlank()) {
+    val launchInstanceId = if (selectedModel != null) {
         activeProvider?.instanceId.orEmpty()
     } else {
         selectedProject?.defaultModelInstanceId.orEmpty()
     }
-    val launchModel = selectedModel.ifBlank { selectedProject?.defaultModel.orEmpty() }
+    val launchModel = selectedModel ?: selectedProject?.defaultModel.orEmpty()
     val launchProvider = providers.firstOrNull { it.instanceId == launchInstanceId }
     val effort = remember(launchProvider, launchModel) {
         launchProvider?.let { provider ->
             provider.models.firstOrNull { it.slug == launchModel }?.let(provider::reasoningEffortFor)
         }
     }
-    var effortValue by remember(selectedEnvId, launchInstanceId, launchModel, effort) {
-        mutableStateOf(effort?.initialValue)
-    }
+    val effortValue = effort?.let { draft.effort(launchInstanceId, launchModel, it) }
     val effortChoice = effort?.choices?.firstOrNull { it.id == effortValue }
     var effortExpanded by remember(selectedEnvId, launchInstanceId, launchModel, effort) { mutableStateOf(false) }
 
@@ -217,9 +196,9 @@ fun NewThreadSheet(
         ComposerCompletionLogic.mergeCatalogs(activeProvider, workspaceCatalog)
     }
 
-    var promptValue by remember { mutableStateOf(TextFieldValue("")) }
-    var runtimeMode by remember { mutableStateOf("full-access") }
-    var useWorktree by remember { mutableStateOf(false) }
+    val promptValue = draft.prompt
+    val runtimeMode = draft.runtimeMode
+    val useWorktree = draft.useWorktree
     val projectRoot = selectedProject?.workspaceRoot
     var worktreeBase by remember(selectedEnvId, selectedProjectId, projectRoot, useWorktree) {
         mutableStateOf<Result<WorktreeBase>?>(null)
@@ -231,7 +210,6 @@ fun NewThreadSheet(
         worktreeBase = result
     }
     val base = worktreeBase?.getOrNull()
-    val launchAttempt = remember(selectedEnvId, selectedProjectId) { ThreadLaunchAttempt() }
     var launching by remember { mutableStateOf(false) }
     val audioModel = providers.audioModel(launchInstanceId, launchModel)
     val audio = remember(selectedEnvId, selectedProjectId) {
@@ -257,7 +235,7 @@ fun NewThreadSheet(
             existingProjects = envProjects,
             syncManager = syncManager,
             onProjectCreated = { created ->
-                selectedProjectId = created.projectId
+                draft.projectId = created.projectId
                 showAddProjectDialog = false
                 Toast.makeText(context, "Added ${created.title}", Toast.LENGTH_SHORT).show()
             },
@@ -294,7 +272,7 @@ fun NewThreadSheet(
                         FilterChip(
                             selected = env.id == selectedEnvId,
                             enabled = canChangeDestination,
-                            onClick = { selectedEnvId = env.id },
+                            onClick = { draft.selectEnvironment(env.id) },
                             label = { Text(env.label) },
                         )
                     }
@@ -362,7 +340,7 @@ fun NewThreadSheet(
                         FilterChip(
                             selected = project.projectId == selectedProjectId,
                             enabled = canChangeDestination,
-                            onClick = { selectedProjectId = project.projectId },
+                            onClick = { draft.projectId = project.projectId },
                             label = { Text(project.title) },
                         )
                     }
@@ -385,24 +363,19 @@ fun NewThreadSheet(
                 ) {
                     for (provider in providers.filter { it.models.isNotEmpty() }) {
                         FilterChip(
-                            selected = provider.instanceId == selectedInstanceId,
+                            selected = provider.instanceId == activeProvider?.instanceId,
                             enabled = !launching && !audio.recording,
-                            onClick = {
-                                selectedInstanceId = provider.instanceId
-                                selectedModel = provider.models.firstOrNull { it.isDefault }?.slug
-                                    ?: provider.models.firstOrNull()?.slug.orEmpty()
-                            },
+                            onClick = { draft.selectModel(provider.instanceId, null) },
                             label = { Text(provider.label) },
                         )
                     }
                 }
-                val models = activeProvider?.models.orEmpty()
-                if (models.isNotEmpty()) {
+                if (activeProvider != null && activeModels.isNotEmpty()) {
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        for (m in models.filterIndexed { index, model -> index < 8 || model.supportsAudioInput }) {
+                        for (m in activeModels.filterIndexed { index, model -> index < 8 || model.supportsAudioInput }) {
                             Text(
                                 text = m.shortName ?: m.name,
                                 style = MaterialTheme.typography.labelSmall,
@@ -412,7 +385,9 @@ fun NewThreadSheet(
                                     .background(
                                         if (m.slug == selectedModel) T3Colors.AccentSurface else T3Colors.SurfaceElevated,
                                     )
-                                    .clickable(enabled = !launching && !audio.recording) { selectedModel = m.slug }
+                                    .clickable(enabled = !launching && !audio.recording) {
+                                        draft.selectModel(activeProvider.instanceId, m.slug)
+                                    }
                                     .padding(horizontal = 10.dp, vertical = 6.dp),
                             )
                         }
@@ -447,7 +422,7 @@ fun NewThreadSheet(
                                     DropdownMenuItem(
                                         text = { Text(providerDefault) },
                                         onClick = {
-                                            effortValue = null
+                                            draft.selectEffort(launchInstanceId, launchModel, null)
                                             effortExpanded = false
                                         },
                                     )
@@ -456,7 +431,7 @@ fun NewThreadSheet(
                                     DropdownMenuItem(
                                         text = { Text(choice.label) },
                                         onClick = {
-                                            effortValue = choice.id
+                                            draft.selectEffort(launchInstanceId, launchModel, choice.id)
                                             effortExpanded = false
                                         },
                                     )
@@ -480,7 +455,7 @@ fun NewThreadSheet(
                     FilterChip(
                         selected = runtimeMode == value,
                         enabled = !launching,
-                        onClick = { runtimeMode = value },
+                        onClick = { draft.runtimeMode = value },
                         label = { Text(label) },
                     )
                 }
@@ -491,7 +466,7 @@ fun NewThreadSheet(
                     value = useWorktree,
                     enabled = !launching,
                     role = Role.Switch,
-                    onValueChange = { useWorktree = it },
+                    onValueChange = { draft.useWorktree = it },
                 ),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -521,14 +496,14 @@ fun NewThreadSheet(
                     slashCommands = mergedCatalog.slashCommands,
                     isLoading = catalogLoading || mergedCatalog.slashCommandsPending,
                     onSelect = { item ->
-                        promptValue = ComposerCompletionLogic.applyCompletion(promptValue, activeTrigger, item)
+                        draft.prompt = ComposerCompletionLogic.applyCompletion(promptValue, activeTrigger, item)
                     },
                 )
             }
 
             OutlinedTextField(
                 value = promptValue,
-                onValueChange = { promptValue = it },
+                onValueChange = { draft.prompt = it },
                 readOnly = launching,
                 trailingIcon = if (audioModel != null && selectedProject != null && !audio.hasAudio && !launching) {
                     { RecordAudioButton(audio, audioModel) }
@@ -557,7 +532,7 @@ fun NewThreadSheet(
                     } else {
                         null
                     }
-                    val draft = ThreadLaunchDraft(
+                    val launch = ThreadLaunchDraft(
                         envId = selectedEnvId,
                         projectId = selectedProjectId,
                         instanceId = launchInstanceId,
@@ -572,10 +547,10 @@ fun NewThreadSheet(
                     launching = true
                     scope.launch {
                         runCatching {
-                            syncManager.launchThread(draft, launchAttempt, recording)
+                            syncManager.launchThread(launch, draft.attempt, recording)
                         }.onSuccess { newId ->
                             onDismiss()
-                            onThreadCreated(draft.envId, newId)
+                            onThreadCreated(launch.envId, newId)
                         }.onFailure { err ->
                             ensureActive()
                             launching = false

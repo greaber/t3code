@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -44,8 +45,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import codes.t3.android.sync.ProjectFilePreview
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.sync.WorkspaceQueries
+import codes.t3.android.ui.components.MarkdownLink
 import codes.t3.android.ui.theme.T3Colors
 import kotlinx.coroutines.ensureActive
 
@@ -62,6 +65,9 @@ private fun String.codeRows() = buildList {
         add(line.substring(start))
     }
 }
+
+private fun String.rowOfLine(line: Int) =
+    if (line <= 1) 0 else lineSequence().take(line - 1).joinToString("\n").codeRows().size
 
 @Composable
 internal fun <T> reviewResult(vararg keys: Any?, load: suspend () -> T): Result<T>? {
@@ -179,7 +185,79 @@ fun FilesScreen(
     }
 }
 
+/** One file from a link in a conversation. */
+@Composable
+internal fun LinkedFile(cwd: String, file: MarkdownLink.File, queries: WorkspaceQueries, onBack: () -> Unit) {
+    val preview = reviewResult(cwd, file.path) { queries.readProjectFile(cwd, file.path) }
+    FileScaffold(file.path.substringAfterLast('/'), preview, onBack) { FileContents(it, file.line) }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun <T> FileScaffold(title: String, result: Result<T>?, onBack: () -> Unit, content: @Composable (T) -> Unit) {
+    Scaffold(
+        containerColor = T3Colors.Background,
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = T3Colors.Background,
+                    titleContentColor = T3Colors.Foreground,
+                ),
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                title = { Text(text = title, style = MaterialTheme.typography.titleMedium, maxLines = 1) },
+            )
+        },
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+        ) {
+            if (result == null) {
+                CircularProgressIndicator(color = T3Colors.Accent, modifier = Modifier.align(Alignment.Center))
+            } else {
+                result.onSuccess { content(it) }.onFailure {
+                    Text(
+                        text = it.message ?: "Couldn’t load files.",
+                        color = T3Colors.Destructive,
+                        modifier = Modifier.align(Alignment.Center).padding(24.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FileContents(file: ProjectFilePreview, line: Int? = null) {
+    Column {
+        if (file.truncated) PartialResults("Preview truncated. Only the beginning of this file is shown.")
+        val rows = remember(file) { file.contents.codeRows() }
+        val target = remember(file, line) { line?.let { file.contents.rowOfLine(it) }?.takeIf { it < rows.size } }
+        LazyColumn(
+            // Keeps a few lines above the target in view for context.
+            state = rememberLazyListState(((target ?: 0) - 4).coerceAtLeast(0)),
+            modifier = Modifier.fillMaxSize().horizontalScroll(rememberScrollState()),
+            contentPadding = PaddingValues(12.dp),
+        ) {
+            itemsIndexed(rows) { index, row ->
+                Text(
+                    text = row.ifEmpty { " " },
+                    modifier = if (index == target) Modifier.background(T3Colors.WarningSurface) else Modifier,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    color = T3Colors.Foreground,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 internal fun FileBrowser(cwd: String, title: String, queries: WorkspaceQueries, onBack: () -> Unit) {
     val listing = reviewResult(cwd) {
@@ -191,102 +269,47 @@ internal fun FileBrowser(cwd: String, title: String, queries: WorkspaceQueries, 
     val preview = selectedFile?.let { path ->
         reviewResult(cwd, path) { queries.readProjectFile(cwd, path) }
     }
-    val active = if (selectedFile == null) listing else preview
-    val file = preview?.getOrNull()
-    val directory = listing?.getOrNull()
     val back = { if (selectedFile == null) onBack() else selectedFile = null }
     BackHandler(enabled = selectedFile != null, onBack = back)
 
-    Scaffold(
-        containerColor = T3Colors.Background,
-        topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = T3Colors.Background,
-                    titleContentColor = T3Colors.Foreground,
-                ),
-                navigationIcon = {
-                    IconButton(onClick = back) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                title = {
-                    Text(
-                        text = selectedFile ?: title,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                    )
-                },
-            )
-        },
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            when {
-                active == null -> CircularProgressIndicator(
-                    color = T3Colors.Accent,
-                    modifier = Modifier.align(Alignment.Center),
-                )
-                active.isFailure -> Text(
-                    text = active.exceptionOrNull()?.message ?: "Couldn’t load files.",
-                    color = T3Colors.Destructive,
-                    modifier = Modifier.align(Alignment.Center).padding(24.dp),
-                )
-                file != null -> Column {
-                    if (file.truncated) PartialResults("Preview truncated. Only the beginning of this file is shown.")
-                    val lines = remember(file) { file.contents.codeRows() }
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize().horizontalScroll(rememberScrollState()),
-                        contentPadding = PaddingValues(12.dp),
-                    ) {
-                        items(lines) { line ->
-                            Text(
-                                text = line.ifEmpty { " " },
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 12.sp,
-                                lineHeight = 17.sp,
-                                color = T3Colors.Foreground,
-                            )
-                        }
-                    }
-                }
-                directory != null -> Column {
-                    if (directory.truncated) PartialResults("File list truncated. Some paths are missing.")
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        items(directory.entries, key = { it.path }) { entry ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(T3Colors.Surface)
-                                    .clickable(enabled = entry.kind != "directory") {
-                                        selectedFile = entry.path
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Icon(
-                                    imageVector = if (entry.kind == "directory") Icons.Outlined.Folder else Icons.Outlined.Description,
-                                    contentDescription = null,
-                                    tint = if (entry.kind == "directory") T3Colors.Info else T3Colors.Muted,
-                                )
-                                Text(
-                                    text = entry.path,
-                                    fontFamily = FontFamily.Monospace,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = T3Colors.Foreground,
-                                )
+    val path = selectedFile
+    if (path != null) {
+        FileScaffold(path, preview, back) { FileContents(it) }
+        return
+    }
+    FileScaffold(title, listing, back) { directory ->
+        Column {
+            if (directory.truncated) PartialResults("File list truncated. Some paths are missing.")
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                items(directory.entries, key = { it.path }) { entry ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(T3Colors.Surface)
+                            .clickable(enabled = entry.kind != "directory") {
+                                selectedFile = entry.path
                             }
-                        }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (entry.kind == "directory") Icons.Outlined.Folder else Icons.Outlined.Description,
+                            contentDescription = null,
+                            tint = if (entry.kind == "directory") T3Colors.Info else T3Colors.Muted,
+                        )
+                        Text(
+                            text = entry.path,
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = T3Colors.Foreground,
+                        )
                     }
                 }
             }
