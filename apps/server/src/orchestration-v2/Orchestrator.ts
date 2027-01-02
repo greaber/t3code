@@ -2409,11 +2409,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         messageRoles: ["user"],
       });
       const deliveryRunId = messages[0]?.runId;
+      // Until dispatch the reservation only collects IDs. Dispatch reads the reports together.
+      if (deliveryRunId == null) return { thread, parentRun, runs: [], messages, subagents: [] };
       const { runs, subagents } = yield* projectionStore.getThreadRecords(
         parentThreadId,
         ["runs", "subagents"],
         {
-          runIds: deliveryRunId == null ? [] : [deliveryRunId],
+          runIds: [deliveryRunId],
           subagentIds: [...delivery.taskIds, task.id],
         },
       );

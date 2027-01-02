@@ -4687,7 +4687,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     )`
                     : sql``
               }
-            ORDER BY COALESCE(started_at, ''), subagent_id ASC
+            ORDER BY started_at, subagent_id ASC
           `
               : sql<PayloadRow>`
             SELECT payload_json FROM orchestration_v2_projection_subagents

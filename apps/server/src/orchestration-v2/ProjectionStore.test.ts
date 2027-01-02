@@ -3174,8 +3174,8 @@ const subagentRecordsSelectById = Effect.gen(function* () {
   const store = yield* ProjectionStore.ProjectionStoreV2;
   const threadId = yield* addRolledBackRecoveryCandidate("subagent-records-by-id");
   const now = yield* DateTime.now;
-  const ids = [NodeId.make("node:subagent-by-id:a"), NodeId.make("node:subagent-by-id:b")];
-  for (const id of ids) {
+  const ids = ["a", "b", "c"].map((suffix) => NodeId.make(`node:subagent-by-id:${suffix}`));
+  for (const id of ids.toReversed()) {
     yield* store.apply({
       id: EventId.make(`event:${id}`),
       type: "subagent.updated",
@@ -3201,7 +3201,7 @@ const subagentRecordsSelectById = Effect.gen(function* () {
         model: null,
         status: "running",
         result: null,
-        startedAt: now,
+        startedAt: id === ids[2] ? null : now,
         completedAt: null,
         updatedAt: now,
       },
@@ -3211,7 +3211,13 @@ const subagentRecordsSelectById = Effect.gen(function* () {
     store
       .getThreadRecords(threadId, ["subagents"], subagentIds === undefined ? {} : { subagentIds })
       .pipe(Effect.map(({ subagents }) => subagents.map((task) => task.id)));
-  assert.deepEqual(yield* read(), ids);
+  const trace = traceSqlStatements();
+  assert.deepEqual(yield* read().pipe(Effect.withTracer(trace.tracer)), [ids[2], ids[0], ids[1]]);
+  const plan = (yield* queryPlan(
+    trace.statements.find((query) => query.includes("FROM orchestration_v2_projection_subagents")),
+  )).join("\n");
+  assert.include(plan, "subagents_thread_idx");
+  assert.notInclude(plan, "TEMP B-TREE");
   assert.deepEqual(yield* read([ids[1]!]), [ids[1]]);
   assert.deepEqual(yield* read([]), []);
 });
